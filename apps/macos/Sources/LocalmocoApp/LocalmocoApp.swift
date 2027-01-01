@@ -11,7 +11,7 @@ struct LocalmocoApp: App {
     @Environment(\.openWindow) private var openWindow
 
     var body: some Scene {
-        MenuBarExtra("Localmoco", systemImage: "waveform") {
+        MenuBarExtra {
             let coordinator = appDelegate.coordinator
             let appState = coordinator.appState
 
@@ -71,6 +71,10 @@ struct LocalmocoApp: App {
                 NSApplication.shared.terminate(nil)
             }
             .keyboardShortcut("q")
+        } label: {
+            let isActive = appDelegate.coordinator.appState.isMenuBarActive
+            Image(nsImage: MenuBarIcon.image(isActive: isActive))
+                .accessibilityLabel(isActive ? "Localmoco (Dictating)" : "Localmoco")
         }
 
         Window("Localmoco Settings", id: WindowID.settings) {

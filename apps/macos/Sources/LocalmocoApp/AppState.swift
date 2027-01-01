@@ -245,6 +245,17 @@ final class LocalmocoAppState {
         allowCloudBoost ? "Hybrid Boost" : "100% On-Device"
     }
 
+    /// True while a dictation session or active HUD state is underway,
+    /// switching the menu bar icon from the outlined B1/B4 keycap to the solid B3 cutout.
+    var isMenuBarActive: Bool {
+        switch hudState {
+        case .listening, .streaming, .finalizing, .privacyLocked:
+            true
+        case .idle, .captured, .inserted:
+            false
+        }
+    }
+
     func addVocabularyTerm(_ raw: String) -> Bool {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !customVocabulary.contains(trimmed) else { return false }

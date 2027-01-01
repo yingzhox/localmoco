@@ -10,9 +10,9 @@ Use Swift 6 (Xcode 16 or later) from the repository root.
 swift run --package-path apps/macos Localmoco
 ```
 
-Look for the waveform in the menu bar. Localmoco runs without a Dock icon. The **Preview HUD State** menu is available in debug builds.
+Look for the Localmoco keycap-wave icon in the menu bar — an outlined keycap with a status dot when idle ([MenuBarIdleTemplate.svg](../../docs/design/brand/MenuBarIdleTemplate.svg)) that switches to a solid cutout keycap ([MenuBarActiveTemplate.svg](../../docs/design/brand/MenuBarActiveTemplate.svg)) while listening, streaming, or refining. Localmoco runs without a Dock icon. The **Preview HUD State** menu is available in debug builds.
 
-| To try | Choose from the waveform menu |
+| To try | Choose from the Localmoco menu |
 | --- | --- |
 | Show or hide the floating panel | **Toggle Dictation HUD** |
 | See the animated meter and timer | **Preview HUD State → Listening** |

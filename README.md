@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/design/brand/Localmoco.png" width="96" alt="">
+  <img src="docs/design/brand/Localmoco.png" width="96" alt="Localmoco">
 </p>
 
 <h1 align="center">Localmoco</h1>
@@ -31,7 +31,7 @@ Run the debug build on macOS 14 or later with Swift 6.
 swift run --package-path apps/macos Localmoco
 ```
 
-Click the waveform in the menu bar and choose **Preview HUD State → Streaming + Context**. The overlay shows a sample sentence while your editor keeps focus. See the [macOS guide](apps/macos/README.md) for other preview states and settings.
+Click the Localmoco keycap-wave icon in the menu bar and choose **Preview HUD State → Streaming + Context**. The menu bar icon switches from its outlined keycap state to a solid cutout while dictation is active, and the overlay shows a sample sentence while your editor keeps focus. See the [macOS guide](apps/macos/README.md) for other preview states and settings.
 
 ### Run the Rust engine
 
@@ -51,6 +51,7 @@ Look for `ZER: PASS` when the cleaned text matches the reference. The `mail-self
 - **Native interface.** SwiftUI and AppKit keep the controls in the menu bar. A floating panel shows progress without taking keyboard focus.
 - **Shared engine.** The [Rust core](crates/localmoco-core/src) handles audio framing, voice activity detection, session state, and text cleanup. The [bindings crate](crates/localmoco-ffi) will connect it to the native apps.
 - **Privacy.** The [routing policy](crates/localmoco-core/src/context.rs) keeps processing local by default and blocks cloud refinement for protected apps. No cloud provider is connected.
+- **Brand & icons.** The **Steel Pulse Key** app icon (`docs/design/brand/Localmoco.png`, `.icns`, `.ico`) pairs a brushed-steel push-to-talk keycap with Localmoco's voice resonance wave, matched by monochrome menu bar templates for [idle](docs/design/brand/MenuBarIdleTemplate.svg) and [active dictation](docs/design/brand/MenuBarActiveTemplate.svg).
 
 Read the [architecture](docs/architecture.md) for the streaming design and latency targets, or explore the [interactive design study](docs/design/README.md).
 

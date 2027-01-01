@@ -11,6 +11,8 @@ targets:
     platform: macOS
     sources:
       - path: Sources/LocalmocoApp
+      - path: Resources/Localmoco.icns
+        buildPhase: resources
     info:
       path: Resources/Info.plist
     entitlements:

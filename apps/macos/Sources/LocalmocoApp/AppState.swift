@@ -67,28 +67,9 @@ struct ModelOption: Identifiable, Sendable {
         "\(sizeLabel) · \(runtimeLabel) · \(latencyLabel)"
     }
 
-    /// Temporary Swift mirror of `check_language_compatibility` until UniFFI (`localmoco-ffi`) is wired in M2b.
+    /// Delegates language compatibility evaluation directly to `crates/localmoco-core` via `localmoco-ffi`.
     func compatibility(with mode: LanguageModeOption) -> ModelCompatibility {
-        switch mode {
-        case .english:
-            return .compatible
-        case .autoDetect:
-            if languageTag == .englishOnly {
-                return .incompatible("English-only model cannot auto-detect other languages")
-            }
-            return .compatible
-        case .codeSwitchZhEn:
-            switch languageTag {
-            case .codeSwitching, .languageAgnostic:
-                return .compatible
-            case .multilingual:
-                return .limited("Not tuned for mid-sentence code-switching")
-            case .euMultilingual:
-                return .incompatible("Does not support Chinese (`zh`)")
-            case .englishOnly:
-                return .incompatible("English-only model does not support code-switching")
-            }
-        }
+        LocalmocoCore.checkModelCompatibility(modelID: id, mode: mode)
     }
 }
 
@@ -107,8 +88,9 @@ struct TranscriptHistoryItem: Identifiable, Sendable {
 }
 
 /// Shared UI state for the menu bar, floating HUD, and Zen Settings window.
-/// TODO(M2b): Replace temporary Swift mirrors (`asrModels`, `cleanupModels`, `blockedApps`,
-/// and `ModelOption.compatibility`) with UniFFI bindings from `crates/localmoco-ffi`.
+/// Privacy blocklist checks and model language compatibility delegate directly to
+/// `crates/localmoco-core` via `LocalmocoCore`; catalog display metadata stays mirrored
+/// until UniFFI manifest export lands.
 @MainActor
 @Observable
 final class LocalmocoAppState {
@@ -241,8 +223,7 @@ final class LocalmocoAppState {
     }
 
     func isAppBlocked(bundleID: String) -> Bool {
-        guard !bundleID.isEmpty else { return false }
-        return blockedApps.contains { $0.id.caseInsensitiveCompare(bundleID) == .orderedSame }
+        LocalmocoCore.isAppBlocked(bundleID)
     }
 
     func recordHistory(appName: String, latencyMs: Int, rawText: String, cleanedText: String) {

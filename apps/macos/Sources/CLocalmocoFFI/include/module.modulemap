@@ -1,0 +1,4 @@
+module CLocalmocoFFI {
+    header "../../../../../crates/localmoco-ffi/include/localmoco_ffi.h"
+    export *
+}

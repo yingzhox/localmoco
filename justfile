@@ -30,6 +30,7 @@ deny:
 macos-project:
     xcodegen generate --spec apps/macos/project.yml
 
-# Build the Swift package directly (macOS)
+# Build the Rust FFI staticlib and Swift package directly (macOS)
 macos-build:
+    cargo build -p localmoco-ffi
     swift build --package-path apps/macos

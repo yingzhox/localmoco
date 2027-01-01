@@ -1,0 +1,141 @@
+import CLocalmocoFFI
+import Foundation
+
+/// Safe Swift wrapper around the `crates/localmoco-ffi` C-ABI boundary.
+enum LocalmocoCore {
+    static var version: String {
+        guard let ptr = localmoco_core_version() else { return "0.0.0" }
+        return String(cString: ptr)
+    }
+
+    static var defaultSampleRateHz: UInt32 {
+        localmoco_default_sample_rate_hz()
+    }
+
+    static func isAppBlocked(_ bundleID: String) -> Bool {
+        guard !bundleID.isEmpty else { return false }
+        return bundleID.withCString { localmoco_is_app_blocked($0) }
+    }
+
+    static func checkModelCompatibility(modelID: String, mode: LanguageModeOption) -> ModelCompatibility {
+        var reasonPtr: UnsafeMutablePointer<CChar>?
+        let status = modelID.withCString { idPtr in
+            localmoco_check_model_compatibility(idPtr, mode.ffiCode, &reasonPtr)
+        }
+        defer {
+            if let reasonPtr {
+                localmoco_string_free(reasonPtr)
+            }
+        }
+
+        let reason = reasonPtr.map { String(cString: $0) } ?? "Incompatible with selected language mode"
+        switch status {
+        case UInt8(LOCALMOCO_COMPAT_OK):
+            return .compatible
+        case UInt8(LOCALMOCO_COMPAT_LIMITED):
+            return .limited(reason)
+        default:
+            return .incompatible(reason)
+        }
+    }
+}
+
+/// Thread-safe RAII actor wrapping an opaque Rust `LocalmocoSessionHandle`.
+///
+/// Running FFI audio ingestion (`pushAudio`) and finalization (`finish`) inside a dedicated
+/// Swift `actor` keeps heavy VAD/ASR/cleanup work off `@MainActor` while guaranteeing exclusive
+/// access to the Rust handle.
+actor LocalmocoCoreSession {
+    struct FinishOutput: Sendable {
+        let cleanedText: String
+        let audioDurationMs: UInt64
+        let isCloudBoost: Bool
+    }
+
+    // Safe: all accesses occur exclusively inside this actor, and `deinit` runs only after
+    // the last reference to the actor is released.
+    private nonisolated(unsafe) var handle: OpaquePointer?
+
+    init() {
+        self.handle = localmoco_session_new()
+    }
+
+    deinit {
+        if let handle {
+            localmoco_session_free(handle)
+        }
+    }
+
+    @discardableResult
+    func start(context: LocalAppContext, languageMode: LanguageModeOption) -> Bool {
+        guard let handle else { return false }
+        return context.appID.withCString { appIDPtr in
+            context.appName.withCString { appNamePtr in
+                withOptionalCString(context.surroundingText) { surroundingPtr in
+                    localmoco_session_start(
+                        handle,
+                        appIDPtr,
+                        appNamePtr,
+                        surroundingPtr,
+                        languageMode.ffiCode
+                    )
+                }
+            }
+        }
+    }
+
+    @discardableResult
+    func pushAudio(_ samples: [Float]) -> Bool {
+        guard let handle else { return false }
+        return samples.withUnsafeBufferPointer { buf in
+            localmoco_session_push_audio(handle, buf.baseAddress, buf.count)
+        }
+    }
+
+    func finish() -> FinishOutput? {
+        guard let handle else { return nil }
+        var cleanedPtr: UnsafeMutablePointer<CChar>?
+        var audioMs: UInt64 = 0
+        var route: UInt8 = 0
+
+        let ok = localmoco_session_finish(handle, &cleanedPtr, &audioMs, &route)
+        defer {
+            if let cleanedPtr {
+                localmoco_string_free(cleanedPtr)
+            }
+        }
+
+        guard ok else { return nil }
+        let text = cleanedPtr.map { String(cString: $0) } ?? ""
+        return FinishOutput(
+            cleanedText: text,
+            audioDurationMs: audioMs,
+            isCloudBoost: route == UInt8(LOCALMOCO_ROUTE_CLOUD_BOOST)
+        )
+    }
+
+    func cancel() {
+        guard let handle else { return }
+        localmoco_session_cancel(handle)
+    }
+}
+
+private func withOptionalCString<Result>(
+    _ string: String?,
+    _ body: (UnsafePointer<CChar>?) -> Result
+) -> Result {
+    if let string {
+        return string.withCString { body($0) }
+    }
+    return body(nil)
+}
+
+private extension LanguageModeOption {
+    var ffiCode: UInt8 {
+        switch self {
+        case .english: UInt8(LOCALMOCO_LANG_ENGLISH)
+        case .autoDetect: UInt8(LOCALMOCO_LANG_AUTO_DETECT)
+        case .codeSwitchZhEn: UInt8(LOCALMOCO_LANG_CODESWITCH_ZH_EN)
+        }
+    }
+}

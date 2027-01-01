@@ -181,7 +181,7 @@ actor LocalmocoCoreSession {
 
     @discardableResult
     func start(context: LocalAppContext, languageMode: LanguageModeOption) -> Bool {
-        guard let handle else { return false }
+        guard !Task.isCancelled, let handle else { return false }
         return context.appID.withCString { appIDPtr in
             context.appName.withCString { appNamePtr in
                 withOptionalCString(context.surroundingText) { surroundingPtr in

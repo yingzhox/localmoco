@@ -183,18 +183,17 @@ impl ModelStore {
     }
 
     /// Removes a cached model directory if present, returning `true` when deleted.
+    /// Maps only `NotFound` to `Ok(false)` and propagates other I/O errors.
     pub fn remove(&self, model_id: &str) -> Result<bool, CoreError> {
         let dir = self.model_dir(model_id)?;
-        if !dir.exists() {
-            return Ok(false);
-        }
-        fs::remove_dir_all(&dir).map_err(|err| {
-            CoreError::EngineFailure(format!(
+        match fs::remove_dir_all(&dir) {
+            Ok(()) => Ok(true),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(CoreError::EngineFailure(format!(
                 "failed to remove model cache `{}`: {err}",
                 dir.display()
-            ))
-        })?;
-        Ok(true)
+            ))),
+        }
     }
 
     /// Returns total bytes currently occupied by installed `model.bin` files under `root_dir`.

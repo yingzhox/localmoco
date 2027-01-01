@@ -332,7 +332,8 @@ final class DictationCoordinator {
         audioCapture.onAudioBuffer = nil
         elapsedTimerTask?.cancel()
         elapsedTimerTask = nil
-        sessionTask?.cancel()
+        let previousSessionTask = sessionTask
+        previousSessionTask?.cancel()
         sessionTask = nil
         speechEngine.cancel()
         audioCapture.stopAndDiscard()
@@ -343,6 +344,7 @@ final class DictationCoordinator {
         if customBackend == nil {
             let coreSession = self.coreSession
             cancelCoreTask = Task {
+                _ = await previousSessionTask?.value
                 await coreSession.cancel()
             }
         }

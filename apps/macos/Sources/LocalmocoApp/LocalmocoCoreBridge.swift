@@ -38,6 +38,55 @@ enum LocalmocoCore {
             return .incompatible(reason)
         }
     }
+
+    struct CleanupOutput: Sendable {
+        let cleanedText: String
+        let isCloudBoost: Bool
+    }
+
+    static func cleanupText(
+        rawText: String,
+        confidence: Float,
+        context: LocalAppContext,
+        languageMode: LanguageModeOption,
+        allowCloudBoost: Bool,
+        cloudThreshold: Float
+    ) -> CleanupOutput {
+        var cleanedPtr: UnsafeMutablePointer<CChar>?
+        var route: UInt8 = 0
+
+        let ok = rawText.withCString { rawPtr in
+            context.appID.withCString { appIDPtr in
+                context.appName.withCString { appNamePtr in
+                    withOptionalCString(context.surroundingText) { surroundingPtr in
+                        localmoco_cleanup_text(
+                            rawPtr,
+                            confidence,
+                            appIDPtr,
+                            appNamePtr,
+                            surroundingPtr,
+                            languageMode.ffiCode,
+                            allowCloudBoost,
+                            cloudThreshold,
+                            &cleanedPtr,
+                            &route
+                        )
+                    }
+                }
+            }
+        }
+        defer {
+            if let cleanedPtr {
+                localmoco_string_free(cleanedPtr)
+            }
+        }
+
+        let cleaned = (ok ? cleanedPtr.map { String(cString: $0) } : nil) ?? rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        return CleanupOutput(
+            cleanedText: cleaned,
+            isCloudBoost: route == UInt8(LOCALMOCO_ROUTE_CLOUD_BOOST)
+        )
+    }
 }
 
 /// Thread-safe RAII actor wrapping an opaque Rust `LocalmocoSessionHandle`.

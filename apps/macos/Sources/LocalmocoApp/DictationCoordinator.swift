@@ -9,19 +9,20 @@ struct DictationResult: Sendable {
     let shouldInject: Bool
 }
 
-/// Optional override backend protocol (used by future macOS-native `FluidAudio` / `mlx-swift`
-/// fast paths or tests). By default, `DictationCoordinator` executes directly in `LocalmocoCoreSession`.
+/// Optional override backend protocol (used by future `FluidAudio` / `mlx-swift` fast paths or tests).
 protocol DictationBackend: Sendable {
     func transcribeAndClean(samples16k: [Float], context: LocalAppContext) async -> DictationResult?
 }
 
 /// Coordinates macOS OS integration (`GlobalHotkeyMonitor`, `AudioCaptureService`,
-/// `ActiveAppContextReader`, and `FloatingPillPanel`) with the Rust core via `LocalmocoCoreSession`.
+/// `AppleOnDeviceSpeechEngine`, `ActiveAppContextReader`, and `FloatingPillPanel`)
+/// with the Rust core via `LocalmocoCoreSession` and `LocalmocoCore.cleanupText`.
 @MainActor
 final class DictationCoordinator {
     let appState: LocalmocoAppState
     let permissions: PermissionsManager
     private let coreSession = LocalmocoCoreSession()
+    private let speechEngine = AppleOnDeviceSpeechEngine()
     private let hotkeyMonitor = GlobalHotkeyMonitor()
     private let audioCapture = AudioCaptureService()
     private let customBackend: (any DictationBackend)?
@@ -30,6 +31,7 @@ final class DictationCoordinator {
     private var activeContext: LocalAppContext?
     private var sessionStartDate: Date?
     private var activeCaptureGeneration: UInt64?
+    private var activeSpeechGeneration: UInt64?
     private var activeSessionID: UInt64 = 0
     private var elapsedTimerTask: Task<Void, Never>?
     private var sessionTask: Task<Void, Never>?
@@ -50,6 +52,19 @@ final class DictationCoordinator {
         audioCapture.onAmplitude = { [weak self] generation, amplitude in
             guard let self, self.activeCaptureGeneration == generation else { return }
             self.appState.liveAmplitude = amplitude
+        }
+
+        speechEngine.onPartial = { [weak self] generation, partialText in
+            guard let self,
+                  self.activeSpeechGeneration == generation,
+                  let context = self.activeContext
+            else { return }
+            if !self.appState.isAppBlocked(bundleID: context.appID) {
+                self.appState.hudState = .streaming(partialText: partialText, appName: context.appName)
+                if self.appState.isHUDVisible {
+                    self.hudPanel?.show(placement: self.appState.hudPlacement)
+                }
+            }
         }
 
         hotkeyMonitor.onStart = { [weak self] in
@@ -98,6 +113,8 @@ final class DictationCoordinator {
     private func beginDictation() {
         sessionTask?.cancel()
         sessionTask = nil
+        speechEngine.cancel()
+        activeSpeechGeneration = nil
         activeSessionID &+= 1
         let currentSessionID = activeSessionID
 
@@ -116,6 +133,17 @@ final class DictationCoordinator {
         }
         showHUD(autoDismiss: nil)
 
+        // Start on-device streaming ASR when authorized and no custom override backend is set.
+        if customBackend == nil, let speechGen = try? speechEngine.start(languageMode: languageMode) {
+            activeSpeechGeneration = speechGen
+            let engine = self.speechEngine
+            audioCapture.onAudioBuffer = { buffer in
+                engine.append(buffer: buffer, generation: speechGen)
+            }
+        } else {
+            audioCapture.onAudioBuffer = nil
+        }
+
         do {
             activeCaptureGeneration = try audioCapture.start()
         } catch {
@@ -124,7 +152,7 @@ final class DictationCoordinator {
             return
         }
 
-        if customBackend == nil {
+        if customBackend == nil && activeSpeechGeneration == nil {
             let coreSession = self.coreSession
             sessionTask = Task { [weak self] in
                 await coreSession.cancel()
@@ -147,16 +175,20 @@ final class DictationCoordinator {
         elapsedTimerTask?.cancel()
         elapsedTimerTask = nil
         activeCaptureGeneration = nil
+        audioCapture.onAudioBuffer = nil
 
         let samples = audioCapture.stopAndDrainSamples()
         let context = activeContext ?? LocalAppContext(appID: "", appName: "Unknown", surroundingText: nil)
+        let speechGen = activeSpeechGeneration
+        activeSpeechGeneration = nil
         activeContext = nil
         appState.liveAmplitude = 0.0
 
         let previousStartTask = sessionTask
         guard !samples.isEmpty else {
+            speechEngine.cancel()
             let coreSession = self.coreSession
-            if customBackend == nil {
+            if customBackend == nil && speechGen == nil {
                 sessionTask = Task {
                     _ = await previousStartTask?.value
                     await coreSession.cancel()
@@ -167,28 +199,50 @@ final class DictationCoordinator {
         }
 
         let currentSessionID = activeSessionID
+        let languageMode = appState.languageMode
+        let allowCloudBoost = appState.allowCloudBoost
+        let cloudThreshold = Float(appState.cloudEscalationThreshold)
         appState.hudState = .finalizing
         showHUD(autoDismiss: nil)
 
         let finishStarted = Date()
         let coreSession = self.coreSession
+        let speechEngine = self.speechEngine
         let backendOverride = self.customBackend
 
         sessionTask = Task { [weak self] in
-            // Ensure `coreSession.start(...)` completed before pushing audio off `@MainActor`.
             _ = await previousStartTask?.value
             guard !Task.isCancelled else { return }
 
             let result: DictationResult?
             if let backendOverride {
                 result = await backendOverride.transcribeAndClean(samples16k: samples, context: context)
+            } else if let speechGen {
+                if let speechOut = await speechEngine.finish(generation: speechGen) {
+                    let cleanup = LocalmocoCore.cleanupText(
+                        rawText: speechOut.text,
+                        confidence: speechOut.confidence,
+                        context: context,
+                        languageMode: languageMode,
+                        allowCloudBoost: allowCloudBoost,
+                        cloudThreshold: cloudThreshold
+                    )
+                    result = cleanup.cleanedText.isEmpty
+                        ? nil
+                        : DictationResult(
+                            rawText: speechOut.text,
+                            cleanedText: cleanup.cleanedText,
+                            shouldInject: true
+                        )
+                } else {
+                    result = nil
+                }
             } else {
                 let pushed = await coreSession.pushAudio(samples)
                 if pushed, let output = await coreSession.finish(), !output.cleanedText.isEmpty {
                     result = DictationResult(
                         rawText: output.cleanedText,
                         cleanedText: output.cleanedText,
-                        // Placeholder ASR inside `localmoco-ffi` stays dry-run until real ASR weights land.
                         shouldInject: false
                     )
                 } else {
@@ -223,15 +277,22 @@ final class DictationCoordinator {
     }
 
     private func cancelDictation() {
-        guard activeCaptureGeneration != nil || sessionTask != nil || appState.hudState != .idle else {
+        guard activeCaptureGeneration != nil
+            || activeSpeechGeneration != nil
+            || sessionTask != nil
+            || appState.hudState != .idle
+        else {
             return
         }
         activeSessionID &+= 1
         activeCaptureGeneration = nil
+        activeSpeechGeneration = nil
+        audioCapture.onAudioBuffer = nil
         elapsedTimerTask?.cancel()
         elapsedTimerTask = nil
         sessionTask?.cancel()
         sessionTask = nil
+        speechEngine.cancel()
         audioCapture.stopAndDiscard()
         activeContext = nil
         resetAndHideHUD()

@@ -26,6 +26,9 @@ final class AudioCaptureService: @unchecked Sendable {
     /// Called on the main actor with `(generation, amplitude)` where amplitude is in `0.0...1.0`.
     var onAmplitude: (@MainActor @Sendable (UInt64, Double) -> Void)?
 
+    /// Called synchronously on the audio tap thread with each live PCM buffer for streaming ASR.
+    var onAudioBuffer: (@Sendable (AVAudioPCMBuffer) -> Void)?
+
     /// Enumerates connected audio input devices using `AVCaptureDevice.DiscoverySession`.
     static func availableInputDeviceNames() -> [String] {
         let session = AVCaptureDevice.DiscoverySession(
@@ -74,9 +77,11 @@ final class AudioCaptureService: @unchecked Sendable {
         let maxOutFrames = AVAudioFrameCount(max(64.0, ceil(Double(tapFrames) * ratio * 2.0)))
         let reusableOutBuffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: maxOutFrames)
         let amplitudeCallback = onAmplitude
+        let bufferCallback = onAudioBuffer
 
         inputNode.installTap(onBus: 0, bufferSize: tapFrames, format: hwFormat) { [weak self] buffer, _ in
             guard let self else { return }
+            bufferCallback?(buffer)
             let rms = Self.computeRMS(buffer: buffer)
             let now = ProcessInfo.processInfo.systemUptime
 

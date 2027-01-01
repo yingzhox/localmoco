@@ -1,0 +1,247 @@
+import AVFoundation
+import Foundation
+import os
+import Speech
+
+struct SpeechRecognitionOutput: Sendable {
+    let text: String
+    let confidence: Float
+}
+
+enum OnDeviceSpeechError: Error, Sendable {
+    case unauthorized
+    case recognizerUnavailable
+    case onDeviceUnsupported
+}
+
+/// 100% on-device macOS streaming ASR engine backed by `SFSpeechRecognizer`
+/// (`requiresOnDeviceRecognition = true`).
+///
+/// Streams live partial hypotheses while the user holds the hotkey and returns the
+/// finalized transcript with a bounded tail timeout so hotkey-release latency stays low.
+final class AppleOnDeviceSpeechEngine: @unchecked Sendable {
+    private struct EngineState: @unchecked Sendable {
+        var generation: UInt64 = 0
+        var request: SFSpeechAudioBufferRecognitionRequest?
+        var task: SFSpeechRecognitionTask?
+        var latestText: String = ""
+        var latestConfidence: Float = 0.90
+        var isFinal: Bool = false
+        var finishContinuation: CheckedContinuation<SpeechRecognitionOutput?, Never>?
+    }
+
+    private let state = OSAllocatedUnfairLock(initialState: EngineState())
+
+    /// Called on `@MainActor` with `(generation, partialText)` whenever new partial words arrive.
+    var onPartial: (@MainActor @Sendable (UInt64, String) -> Void)?
+
+    /// Starts a new 100% on-device streaming recognition session and returns its generation token.
+    func start(languageMode: LanguageModeOption) throws -> UInt64 {
+        guard SFSpeechRecognizer.authorizationStatus() == .authorized else {
+            throw OnDeviceSpeechError.unauthorized
+        }
+
+        let locale = Self.locale(for: languageMode)
+        guard let recognizer = SFSpeechRecognizer(locale: locale), recognizer.isAvailable else {
+            throw OnDeviceSpeechError.recognizerUnavailable
+        }
+        guard recognizer.supportsOnDeviceRecognition else {
+            throw OnDeviceSpeechError.onDeviceUnsupported
+        }
+
+        let request = SFSpeechAudioBufferRecognitionRequest()
+        request.requiresOnDeviceRecognition = true
+        request.shouldReportPartialResults = true
+        request.addsPunctuation = true
+
+        let generation: UInt64 = state.withLockUnchecked { s in
+            s.task?.cancel()
+            s.request?.endAudio()
+            if let cont = s.finishContinuation {
+                s.finishContinuation = nil
+                cont.resume(returning: nil)
+            }
+            s.generation &+= 1
+            s.request = request
+            s.task = nil
+            s.latestText = ""
+            s.latestConfidence = 0.90
+            s.isFinal = false
+            return s.generation
+        }
+
+        let partialCallback = onPartial
+        let task = recognizer.recognitionTask(with: request) { [weak self] result, error in
+            guard let self else { return }
+            self.handleRecognitionEvent(
+                generation: generation,
+                result: result,
+                error: error,
+                partialCallback: partialCallback
+            )
+        }
+
+        state.withLockUnchecked { s in
+            if s.generation == generation {
+                s.task = task
+            } else {
+                task.cancel()
+            }
+        }
+        return generation
+    }
+
+    /// Feeds a live microphone audio buffer into the active on-device recognizer.
+    func append(buffer: AVAudioPCMBuffer, generation: UInt64) {
+        let activeRequest: SFSpeechAudioBufferRecognitionRequest? = state.withLockUnchecked { s in
+            guard s.generation == generation else { return nil }
+            return s.request
+        }
+        activeRequest?.append(buffer)
+    }
+
+    /// Ends audio input and waits up to `timeoutMs` for the final transcript,
+    /// falling back gracefully to the latest streaming partial hypothesis.
+    func finish(generation: UInt64, timeoutMs: Int = 350) async -> SpeechRecognitionOutput? {
+        let requestToEnd: SFSpeechAudioBufferRecognitionRequest? = state.withLockUnchecked { s in
+            guard s.generation == generation else { return nil }
+            return s.request
+        }
+        requestToEnd?.endAudio()
+
+        return await withCheckedContinuation { continuation in
+            let immediate: SpeechRecognitionOutput?? = state.withLockUnchecked { s in
+                guard s.generation == generation else { return .some(nil) }
+                if s.isFinal {
+                    let text = s.latestText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    return .some(text.isEmpty ? nil : SpeechRecognitionOutput(text: text, confidence: s.latestConfidence))
+                }
+                s.finishContinuation = continuation
+                return .none
+            }
+
+            if let resolved = immediate {
+                continuation.resume(returning: resolved)
+                return
+            }
+
+            // Bounded tail timeout so hotkey release never stalls waiting on Speech framework.
+            Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(timeoutMs))
+                self?.completeFinishIfPending(generation: generation)
+            }
+        }
+    }
+
+    /// Immediately cancels recognition and discards any in-flight hypotheses.
+    func cancel() {
+        let toCancel: (SFSpeechAudioBufferRecognitionRequest?, SFSpeechRecognitionTask?, CheckedContinuation<SpeechRecognitionOutput?, Never>?) =
+            state.withLockUnchecked { s in
+                s.generation &+= 1
+                let req = s.request
+                let task = s.task
+                let cont = s.finishContinuation
+                s.request = nil
+                s.task = nil
+                s.finishContinuation = nil
+                s.latestText = ""
+                s.isFinal = false
+                return (req, task, cont)
+            }
+
+        toCancel.0?.endAudio()
+        toCancel.1?.cancel()
+        toCancel.2?.resume(returning: nil)
+    }
+
+    private func handleRecognitionEvent(
+        generation: UInt64,
+        result: SFSpeechRecognitionResult?,
+        error: Error?,
+        partialCallback: (@MainActor @Sendable (UInt64, String) -> Void)?
+    ) {
+        var partialToEmit: String?
+        var continuationToResume: (CheckedContinuation<SpeechRecognitionOutput?, Never>, SpeechRecognitionOutput?)?
+
+        state.withLockUnchecked { s in
+            guard s.generation == generation else { return }
+
+            if let result {
+                let text = result.bestTranscription.formattedString
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !text.isEmpty {
+                    s.latestText = text
+                    s.latestConfidence = Self.averageConfidence(for: result.bestTranscription)
+                    if !result.isFinal {
+                        partialToEmit = text
+                    }
+                }
+                if result.isFinal {
+                    s.isFinal = true
+                    if let cont = s.finishContinuation {
+                        s.finishContinuation = nil
+                        let out = s.latestText.isEmpty
+                            ? nil
+                            : SpeechRecognitionOutput(text: s.latestText, confidence: s.latestConfidence)
+                        continuationToResume = (cont, out)
+                    }
+                }
+            }
+
+            if error != nil {
+                s.isFinal = true
+                if let cont = s.finishContinuation {
+                    s.finishContinuation = nil
+                    let out = s.latestText.isEmpty
+                        ? nil
+                        : SpeechRecognitionOutput(text: s.latestText, confidence: s.latestConfidence)
+                    continuationToResume = (cont, out)
+                }
+            }
+        }
+
+        if let text = partialToEmit, let partialCallback {
+            Task { @MainActor in
+                partialCallback(generation, text)
+            }
+        }
+        if let (cont, output) = continuationToResume {
+            cont.resume(returning: output)
+        }
+    }
+
+    private func completeFinishIfPending(generation: UInt64) {
+        let pending: (CheckedContinuation<SpeechRecognitionOutput?, Never>, SpeechRecognitionOutput?)? =
+            state.withLockUnchecked { s in
+                guard s.generation == generation, let cont = s.finishContinuation else { return nil }
+                s.finishContinuation = nil
+                let text = s.latestText.trimmingCharacters(in: .whitespacesAndNewlines)
+                let out = text.isEmpty
+                    ? nil
+                    : SpeechRecognitionOutput(text: text, confidence: s.latestConfidence)
+                return (cont, out)
+            }
+
+        if let (cont, output) = pending {
+            cont.resume(returning: output)
+        }
+    }
+
+    private static func averageConfidence(for transcription: SFTranscription) -> Float {
+        let confidences = transcription.segments.map(\.confidence).filter { $0 > 0 }
+        guard !confidences.isEmpty else { return 0.90 }
+        let sum = confidences.reduce(0, +)
+        return sum / Float(confidences.count)
+    }
+
+    private static func locale(for mode: LanguageModeOption) -> Locale {
+        switch mode {
+        case .english:
+            Locale(identifier: "en-US")
+        case .autoDetect:
+            Locale.current
+        case .codeSwitchZhEn:
+            Locale(identifier: "zh-CN")
+        }
+    }
+}

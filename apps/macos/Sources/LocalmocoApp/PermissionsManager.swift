@@ -3,6 +3,7 @@ import ApplicationServices
 import AVFoundation
 import CoreGraphics
 import Observation
+import Speech
 
 enum PermissionStatus: Equatable, Sendable {
     case granted
@@ -12,16 +13,18 @@ enum PermissionStatus: Equatable, Sendable {
 
 enum SystemSettingsPane: String, Sendable {
     case microphone = "Privacy_Microphone"
+    case speechRecognition = "Privacy_SpeechRecognition"
     case accessibility = "Privacy_Accessibility"
     case inputMonitoring = "Privacy_ListenEvent"
 }
 
-/// Checks and requests the three macOS TCC permissions required for Localmoco:
-/// Microphone, Accessibility (`AXUIElement`), and Input Monitoring (`CGEventTap`).
+/// Checks and requests the macOS TCC permissions required for Localmoco:
+/// Microphone, Speech Recognition (on-device), Accessibility (`AXUIElement`), and Input Monitoring (`CGEventTap`).
 @MainActor
 @Observable
 final class PermissionsManager {
     var microphone: PermissionStatus = .undetermined
+    var speechRecognition: PermissionStatus = .undetermined
     var accessibility: PermissionStatus = .denied
     var inputMonitoring: PermissionStatus = .denied
 
@@ -29,7 +32,10 @@ final class PermissionsManager {
     @ObservationIgnored private nonisolated(unsafe) var activeObserver: NSObjectProtocol?
 
     var allGranted: Bool {
-        microphone == .granted && accessibility == .granted && inputMonitoring == .granted
+        microphone == .granted
+            && speechRecognition == .granted
+            && accessibility == .granted
+            && inputMonitoring == .granted
     }
 
     init() {
@@ -55,6 +61,7 @@ final class PermissionsManager {
 
     func refresh() {
         microphone = Self.currentMicrophoneStatus()
+        speechRecognition = Self.currentSpeechStatus()
         accessibility = AXIsProcessTrusted() ? .granted : .denied
         inputMonitoring = CGPreflightListenEventAccess() ? .granted : .denied
     }
@@ -65,6 +72,18 @@ final class PermissionsManager {
             return
         }
         AVCaptureDevice.requestAccess(for: .audio) { [weak self] _ in
+            Task { @MainActor in
+                self?.refresh()
+            }
+        }
+    }
+
+    func requestSpeechRecognition() {
+        if Self.currentSpeechStatus() == .denied {
+            openSystemSettings(.speechRecognition)
+            return
+        }
+        SFSpeechRecognizer.requestAuthorization { [weak self] _ in
             Task { @MainActor in
                 self?.refresh()
             }
@@ -92,6 +111,19 @@ final class PermissionsManager {
 
     private static func currentMicrophoneStatus() -> PermissionStatus {
         switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        case .authorized:
+            .granted
+        case .notDetermined:
+            .undetermined
+        case .denied, .restricted:
+            .denied
+        @unknown default:
+            .denied
+        }
+    }
+
+    private static func currentSpeechStatus() -> PermissionStatus {
+        switch SFSpeechRecognizer.authorizationStatus() {
         case .authorized:
             .granted
         case .notDetermined:

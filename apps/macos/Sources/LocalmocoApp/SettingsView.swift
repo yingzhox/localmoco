@@ -479,6 +479,13 @@ struct SettingsView: View {
                     action: { permissions.requestMicrophone() }
                 )
                 permissionRow(
+                    "Speech Recognition",
+                    detail: "100% on-device live streaming ASR",
+                    status: permissions.speechRecognition,
+                    palette: palette,
+                    action: { permissions.requestSpeechRecognition() }
+                )
+                permissionRow(
                     "Accessibility",
                     detail: "Active-app context & text insertion",
                     status: permissions.accessibility,

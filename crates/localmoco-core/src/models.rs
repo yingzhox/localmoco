@@ -385,31 +385,98 @@ const SHA256_K: [u32; 64] = [
     0xc671_78f2,
 ];
 
-/// Computes a lowercase hexadecimal SHA-256 digest (FIPS 180-4) with zero external dependencies.
-#[must_use]
-#[allow(clippy::many_single_char_names)]
-pub fn sha256_hex(data: &[u8]) -> String {
-    let mut state: [u32; 8] = [
-        0x6a09_e667,
-        0xbb67_ae85,
-        0x3c6e_f372,
-        0xa54f_f53a,
-        0x510e_527f,
-        0x9b05_688c,
-        0x1f83_d9ab,
-        0x5be0_cd19,
-    ];
+/// Incremental FIPS 180-4 SHA-256 hasher with zero external dependencies and fixed memory usage.
+#[derive(Debug, Clone)]
+pub struct Sha256Hasher {
+    state: [u32; 8],
+    buffer: [u8; 64],
+    buffer_len: usize,
+    total_len: u64,
+}
 
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut padded = Vec::with_capacity((data.len() + 9).div_ceil(64) * 64);
-    padded.extend_from_slice(data);
-    padded.push(0x80);
-    while (padded.len() % 64) != 56 {
-        padded.push(0);
+impl Default for Sha256Hasher {
+    fn default() -> Self {
+        Self::new()
     }
-    padded.extend_from_slice(&bit_len.to_be_bytes());
+}
 
-    for chunk in padded.as_chunks::<64>().0 {
+impl Sha256Hasher {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            state: [
+                0x6a09_e667,
+                0xbb67_ae85,
+                0x3c6e_f372,
+                0xa54f_f53a,
+                0x510e_527f,
+                0x9b05_688c,
+                0x1f83_d9ab,
+                0x5be0_cd19,
+            ],
+            buffer: [0u8; 64],
+            buffer_len: 0,
+            total_len: 0,
+        }
+    }
+
+    /// Feeds the next chunk of bytes into the running digest.
+    pub fn update(&mut self, mut input: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(input.len() as u64);
+
+        if self.buffer_len > 0 {
+            let needed = 64 - self.buffer_len;
+            let take = input.len().min(needed);
+            self.buffer[self.buffer_len..self.buffer_len + take].copy_from_slice(&input[..take]);
+            self.buffer_len += take;
+            input = &input[take..];
+
+            if self.buffer_len == 64 {
+                let block = self.buffer;
+                Self::compress(&mut self.state, &block);
+                self.buffer_len = 0;
+            }
+        }
+
+        let (chunks, remainder) = input.as_chunks::<64>();
+        for chunk in chunks {
+            Self::compress(&mut self.state, chunk);
+        }
+
+        if !remainder.is_empty() {
+            self.buffer[..remainder.len()].copy_from_slice(remainder);
+            self.buffer_len = remainder.len();
+        }
+    }
+
+    /// Consumes the hasher and returns the lowercase hexadecimal SHA-256 digest.
+    #[must_use]
+    pub fn finalize_hex(mut self) -> String {
+        let bit_len = self.total_len.wrapping_mul(8);
+        self.buffer[self.buffer_len] = 0x80;
+        self.buffer_len += 1;
+
+        if self.buffer_len > 56 {
+            self.buffer[self.buffer_len..].fill(0);
+            let block = self.buffer;
+            Self::compress(&mut self.state, &block);
+            self.buffer_len = 0;
+        }
+
+        self.buffer[self.buffer_len..56].fill(0);
+        self.buffer[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        let final_block = self.buffer;
+        Self::compress(&mut self.state, &final_block);
+
+        let mut out = String::with_capacity(64);
+        for word in self.state {
+            let _ = write!(out, "{word:08x}");
+        }
+        out
+    }
+
+    #[allow(clippy::many_single_char_names)]
+    fn compress(state: &mut [u32; 8], chunk: &[u8; 64]) {
         let mut schedule = [0u32; 64];
         for (i, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
             schedule[i] = u32::from_be_bytes(*word);
@@ -427,7 +494,7 @@ pub fn sha256_hex(data: &[u8]) -> String {
                 .wrapping_add(s1);
         }
 
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = state;
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
         for i in 0..64 {
             let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let ch = (e & f) ^ ((!e) & g);
@@ -459,12 +526,14 @@ pub fn sha256_hex(data: &[u8]) -> String {
         state[6] = state[6].wrapping_add(g);
         state[7] = state[7].wrapping_add(h);
     }
+}
 
-    let mut out = String::with_capacity(64);
-    for word in state {
-        let _ = write!(out, "{word:08x}");
-    }
-    out
+/// Computes a lowercase hexadecimal SHA-256 digest (FIPS 180-4) with zero external dependencies.
+#[must_use]
+pub fn sha256_hex(data: &[u8]) -> String {
+    let mut hasher = Sha256Hasher::new();
+    hasher.update(data);
+    hasher.finalize_hex()
 }
 
 /// Verifies downloaded model bytes against an expected hex SHA-256 checksum.
@@ -555,5 +624,16 @@ mod tests {
             verify_sha256(b"abc", "0000"),
             Err(CoreError::ChecksumMismatch { .. })
         ));
+
+        // Verify incremental multi-chunk streaming across block boundaries (>64 bytes).
+        let msg = b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+        let mut hasher = Sha256Hasher::new();
+        for piece in msg.chunks(7) {
+            hasher.update(piece);
+        }
+        assert_eq!(
+            hasher.finalize_hex(),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
     }
 }

@@ -26,6 +26,13 @@ typedef struct LocalmocoSessionHandle LocalmocoSessionHandle;
 #define LOCALMOCO_ROUTE_LOCAL 0
 #define LOCALMOCO_ROUTE_CLOUD_BOOST 1
 
+/* Local model cache status wire constants. */
+#define LOCALMOCO_MODEL_MISSING 0
+#define LOCALMOCO_MODEL_INSTALLED 1
+#define LOCALMOCO_MODEL_CORRUPTED 2
+#define LOCALMOCO_MODEL_BUILTIN 3
+#define LOCALMOCO_MODEL_UNKNOWN 255
+
 /* Static NUL-terminated crate version string (do not free). */
 const char *localmoco_core_version(void);
 
@@ -77,6 +84,18 @@ bool localmoco_session_finish(
 
 /* Cancels any active dictation and discards buffered audio. */
 void localmoco_session_cancel(LocalmocoSessionHandle *handle);
+
+/* Unloads resident ASR/cleanup models when the session is idle (<40 MB idle RAM).
+ * Returns true if unloaded, false if handle is null or a dictation is currently active. */
+bool localmoco_session_unload_idle(LocalmocoSessionHandle *handle);
+
+/* Inspects local model cache status under `cache_dir` for `model_id`.
+ * Writes file size into `*out_size_bytes` when non-null and status is INSTALLED. */
+uint8_t localmoco_model_cache_status(
+    const char *cache_dir,
+    const char *model_id,
+    uint64_t *out_size_bytes
+);
 
 /* Runs a raw transcript through `localmoco-core`'s cleanup & privacy routing policy.
  * `*out_cleaned` is an owned UTF-8 string that must be freed with `localmoco_string_free`. */

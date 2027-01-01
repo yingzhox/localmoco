@@ -5,14 +5,15 @@
 
 use std::ffi::{CStr, CString, c_char};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
 use std::ptr;
 
 use localmoco_core::{
     ActiveAppContext, AudioFormat, AudioFrame, CleanupEngine, CleanupRequest, CleanupRoute,
     CompatibilityStatus, CoreError, DictationSession, EnergyVad, FrameChunker, HybridCleanupEngine,
-    LanguagePreference, PrivacyPolicy, RuleBasedCleanupEngine, TranscriptChunk,
-    TranscriptionEngine, VadEngine, VadState, check_language_compatibility, find_model,
-    merge_vocabulary_hints,
+    LanguagePreference, ModelInstallStatus, ModelStore, PrivacyPolicy, RuleBasedCleanupEngine,
+    TranscriptChunk, TranscriptionEngine, VadEngine, VadState, check_language_compatibility,
+    find_model, merge_vocabulary_hints,
 };
 
 #[cfg(test)]
@@ -26,6 +27,12 @@ const COMPAT_INCOMPATIBLE: u8 = 2;
 
 const ROUTE_LOCAL: u8 = 0;
 const ROUTE_CLOUD_BOOST: u8 = 1;
+
+const MODEL_MISSING: u8 = 0;
+const MODEL_INSTALLED: u8 = 1;
+const MODEL_CORRUPTED: u8 = 2;
+const MODEL_BUILTIN: u8 = 3;
+const MODEL_UNKNOWN: u8 = 255;
 
 const DEFAULT_FRAME_MS: u32 = 30;
 
@@ -421,6 +428,76 @@ pub unsafe extern "C" fn localmoco_session_cancel(handle: *mut LocalmocoSessionH
     }));
 }
 
+/// Unloads resident ASR and cleanup models when the session is idle (`<40 MB` idle RAM target).
+///
+/// # Safety
+/// `handle` must be null or a live, exclusively accessed [`LocalmocoSessionHandle`].
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn localmoco_session_unload_idle(
+    handle: *mut LocalmocoSessionHandle,
+) -> bool {
+    catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: Caller guarantees `handle` is valid and exclusively accessed.
+        let Some(state) = (unsafe { handle.as_mut() }) else {
+            return false;
+        };
+        state.session.unload_idle_models()
+    }))
+    .unwrap_or(false)
+}
+
+/// Inspects local model cache status under `cache_dir` for `model_id`.
+///
+/// # Safety
+/// `cache_dir` and `model_id` must be null or valid NUL-terminated C strings.
+/// `out_size_bytes`, when non-null, must be a valid writable pointer.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn localmoco_model_cache_status(
+    cache_dir: *const c_char,
+    model_id: *const c_char,
+    out_size_bytes: *mut u64,
+) -> u8 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if !out_size_bytes.is_null() {
+            // SAFETY: Caller guarantees `out_size_bytes` is writable when non-null.
+            unsafe {
+                *out_size_bytes = 0;
+            }
+        }
+
+        // SAFETY: String pointers are null-checked inside `c_str_to_string`.
+        let Some(dir) = (unsafe { c_str_to_string(cache_dir) }) else {
+            return MODEL_UNKNOWN;
+        };
+        let Some(id) = (unsafe { c_str_to_string(model_id) }) else {
+            return MODEL_UNKNOWN;
+        };
+        let Some(descriptor) = find_model(&id) else {
+            return MODEL_UNKNOWN;
+        };
+
+        let store = ModelStore::new(PathBuf::from(dir));
+        match store.status(descriptor) {
+            Ok(ModelInstallStatus::BuiltIn) => MODEL_BUILTIN,
+            Ok(ModelInstallStatus::Missing) => MODEL_MISSING,
+            Ok(ModelInstallStatus::Installed { size_bytes, .. }) => {
+                if !out_size_bytes.is_null() {
+                    // SAFETY: Caller guarantees `out_size_bytes` is writable when non-null.
+                    unsafe {
+                        *out_size_bytes = size_bytes;
+                    }
+                }
+                MODEL_INSTALLED
+            }
+            Ok(ModelInstallStatus::Corrupted { .. }) => MODEL_CORRUPTED,
+            Err(_) => MODEL_UNKNOWN,
+        }
+    }))
+    .unwrap_or(MODEL_UNKNOWN)
+}
+
 /// Runs a raw transcript through `localmoco-core`'s cleanup engine and privacy routing policy.
 ///
 /// Always initializes `*out_cleaned = NULL` before returning `false` on error.
@@ -706,6 +783,50 @@ mod tests {
             let cleaned = CStr::from_ptr(cleaned_ptr).to_string_lossy().into_owned();
             assert_eq!(cleaned, "open SettingsView in UniFFI");
             localmoco_string_free(cleaned_ptr);
+        }
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn c_abi_model_cache_status_and_idle_unload() {
+        let handle = localmoco_session_new();
+        assert!(!handle.is_null());
+
+        let dir = std::env::temp_dir().join(format!("localmoco-ffi-cache-{}", std::process::id()));
+        let dir_cstr = CString::new(dir.to_string_lossy().as_ref()).expect("dir cstr");
+        let rules_cstr = CString::new("rules-only").expect("rules");
+        let parakeet_cstr = CString::new("parakeet-redux-coreml").expect("parakeet");
+        let unknown_cstr = CString::new("nonexistent-model").expect("unknown");
+        let mut size_bytes: u64 = 999;
+
+        unsafe {
+            assert!(localmoco_session_unload_idle(handle));
+            assert_eq!(
+                localmoco_model_cache_status(
+                    dir_cstr.as_ptr(),
+                    rules_cstr.as_ptr(),
+                    &raw mut size_bytes
+                ),
+                MODEL_BUILTIN
+            );
+            assert_eq!(size_bytes, 0);
+            assert_eq!(
+                localmoco_model_cache_status(
+                    dir_cstr.as_ptr(),
+                    parakeet_cstr.as_ptr(),
+                    &raw mut size_bytes
+                ),
+                MODEL_MISSING
+            );
+            assert_eq!(
+                localmoco_model_cache_status(
+                    dir_cstr.as_ptr(),
+                    unknown_cstr.as_ptr(),
+                    &raw mut size_bytes
+                ),
+                MODEL_UNKNOWN
+            );
+            localmoco_session_free(handle);
         }
     }
 }

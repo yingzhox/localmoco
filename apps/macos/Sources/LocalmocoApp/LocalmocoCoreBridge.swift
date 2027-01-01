@@ -39,6 +39,62 @@ enum LocalmocoCore {
         }
     }
 
+    enum ModelCacheStatus: Equatable, Sendable {
+        case builtIn
+        case missing
+        case installed(sizeBytes: UInt64)
+        case corrupted
+        case unknown
+
+        var displayLabel: String {
+            switch self {
+            case .builtIn:
+                "Built-in"
+            case .missing:
+                "Not downloaded"
+            case let .installed(sizeBytes):
+                "Installed · \(max(1, Int(sizeBytes / 1_048_576))) MB"
+            case .corrupted:
+                "Checksum mismatch"
+            case .unknown:
+                "Unavailable"
+            }
+        }
+    }
+
+    static var defaultModelCacheDirectory: String {
+        let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return base
+            .appendingPathComponent("Localmoco", isDirectory: true)
+            .appendingPathComponent("models", isDirectory: true)
+            .path
+    }
+
+    static func modelCacheStatus(
+        modelID: String,
+        cacheDir: String = defaultModelCacheDirectory
+    ) -> ModelCacheStatus {
+        var sizeBytes: UInt64 = 0
+        let code = cacheDir.withCString { dirPtr in
+            modelID.withCString { idPtr in
+                localmoco_model_cache_status(dirPtr, idPtr, &sizeBytes)
+            }
+        }
+        switch code {
+        case UInt8(LOCALMOCO_MODEL_BUILTIN):
+            return .builtIn
+        case UInt8(LOCALMOCO_MODEL_MISSING):
+            return .missing
+        case UInt8(LOCALMOCO_MODEL_INSTALLED):
+            return .installed(sizeBytes: sizeBytes)
+        case UInt8(LOCALMOCO_MODEL_CORRUPTED):
+            return .corrupted
+        default:
+            return .unknown
+        }
+    }
+
     struct CleanupOutput: Sendable {
         let cleanedText: String
         let isCloudBoost: Bool
@@ -174,6 +230,12 @@ actor LocalmocoCoreSession {
     func cancel() {
         guard let handle else { return }
         localmoco_session_cancel(handle)
+    }
+
+    @discardableResult
+    func unloadIdle() -> Bool {
+        guard let handle else { return false }
+        return localmoco_session_unload_idle(handle)
     }
 }
 

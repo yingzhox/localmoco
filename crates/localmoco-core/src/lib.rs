@@ -10,6 +10,7 @@ pub mod config;
 pub mod context;
 pub mod engine;
 pub mod error;
+pub mod model_store;
 pub mod models;
 pub mod pipeline;
 pub mod wav;
@@ -25,10 +26,11 @@ pub use engine::{
     TranscriptionEngine,
 };
 pub use error::CoreError;
+pub use model_store::{ModelInstallStatus, ModelStore};
 pub use models::{
     CompatibilityStatus, LanguageCapability, LanguagePreference, ModelDescriptor, ModelKind,
-    ModelRuntime, builtin_models, check_language_compatibility, find_model, models_by_kind,
-    sha256_hex, verify_sha256,
+    ModelRuntime, Sha256Hasher, builtin_models, check_language_compatibility, find_model,
+    models_by_kind, sha256_hex, verify_sha256,
 };
 pub use pipeline::{DictationOutput, DictationSession, SessionState};
 pub use wav::parse_wav_pcm16_mono;

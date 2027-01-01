@@ -186,6 +186,18 @@ where
         self.recorded_ms = 0;
         self.state = SessionState::Idle;
     }
+
+    /// Releases resident ASR and cleanup model weights when the session is idle to keep
+    /// background memory usage under the `<40 MB` idle RAM target.
+    /// Returns `true` if models were unloaded, or `false` if a dictation is active.
+    pub fn unload_idle_models(&mut self) -> bool {
+        if self.state != SessionState::Idle {
+            return false;
+        }
+        self.asr.unload();
+        self.cleanup.unload();
+        true
+    }
 }
 
 #[cfg(test)]
@@ -409,5 +421,47 @@ mod tests {
             .expect("second start succeeds");
         let second = session.finish().expect("second finish succeeds");
         assert_eq!(second.cleaned_text, "[zh] hello");
+    }
+
+    #[test]
+    fn unload_idle_models_only_runs_when_session_is_idle() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Debug)]
+        struct CountingCleanup(Arc<AtomicUsize>);
+        impl CleanupEngine for CountingCleanup {
+            fn unload(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+            fn clean(&self, request: &CleanupRequest<'_>) -> Result<String, CoreError> {
+                Ok(request.raw_text.to_string())
+            }
+        }
+
+        let unloads = Arc::new(AtomicUsize::new(0));
+        let asr = StubAsr {
+            frames_seen: 0,
+            final_text: "ok".to_string(),
+            confidence: 0.99,
+        };
+        let mut session = DictationSession::new(
+            asr,
+            CountingCleanup(Arc::clone(&unloads)),
+            PrivacyPolicy::default(),
+        );
+
+        assert!(session.unload_idle_models());
+        assert_eq!(unloads.load(Ordering::SeqCst), 1);
+
+        session
+            .start(ActiveAppContext::default())
+            .expect("start succeeds");
+        assert!(!session.unload_idle_models());
+        assert_eq!(unloads.load(Ordering::SeqCst), 1);
+
+        session.cancel();
+        assert!(session.unload_idle_models());
+        assert_eq!(unloads.load(Ordering::SeqCst), 2);
     }
 }

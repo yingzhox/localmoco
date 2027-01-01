@@ -35,6 +35,9 @@ final class DictationCoordinator {
     private var activeSessionID: UInt64 = 0
     private var elapsedTimerTask: Task<Void, Never>?
     private var sessionTask: Task<Void, Never>?
+    private var idleUnloadTask: Task<Void, Never>?
+
+    private static let idleUnloadDelaySeconds: Int = 15 * 60
 
     init(
         appState: LocalmocoAppState,
@@ -87,6 +90,8 @@ final class DictationCoordinator {
     }
 
     func stopAll() {
+        idleUnloadTask?.cancel()
+        idleUnloadTask = nil
         cancelDictation()
         hotkeyMonitor.stop()
         appState.isHotkeyActive = false
@@ -111,6 +116,8 @@ final class DictationCoordinator {
     // MARK: - Live Push-to-Talk Lifecycle
 
     private func beginDictation() {
+        idleUnloadTask?.cancel()
+        idleUnloadTask = nil
         sessionTask?.cancel()
         sessionTask = nil
         speechEngine.cancel()
@@ -286,7 +293,21 @@ final class DictationCoordinator {
                     self.appState.hudState = .captured(appName: context.appName, latencyMs: latencyMs)
                 }
                 self.showHUD(autoDismiss: 1.1)
+                self.scheduleIdleUnload()
             }
+        }
+    }
+
+    private func scheduleIdleUnload() {
+        idleUnloadTask?.cancel()
+        let keepWarm = appState.keepCleanupWarm
+        let coreSession = self.coreSession
+        idleUnloadTask = Task {
+            if keepWarm {
+                try? await Task.sleep(for: .seconds(Self.idleUnloadDelaySeconds))
+            }
+            guard !Task.isCancelled else { return }
+            _ = await coreSession.unloadIdle()
         }
     }
 

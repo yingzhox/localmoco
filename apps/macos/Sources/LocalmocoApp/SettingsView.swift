@@ -220,7 +220,9 @@ struct SettingsView: View {
                 }
                 settingRow(
                     "Language Mode",
-                    subtitle: "Controls ASR compatibility and code-switching preservation.",
+                    subtitle: appState.languageMode == .english
+                        ? "Built-in Apple on-device speech supports English (en-US)."
+                        : "Built-in Apple speech is English-only; multilingual & code-switching require Qwen3-ASR.",
                     palette: palette
                 ) {
                     Picker("", selection: $appState.languageMode) {

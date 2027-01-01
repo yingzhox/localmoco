@@ -79,6 +79,12 @@ final class PermissionsManager {
     }
 
     func requestSpeechRecognition() {
+        // Defense-in-depth: never call `SFSpeechRecognizer.requestAuthorization` without the
+        // required usage description in the process Info.plist (which causes a TCC abort).
+        guard Bundle.main.object(forInfoDictionaryKey: "NSSpeechRecognitionUsageDescription") != nil else {
+            openSystemSettings(.speechRecognition)
+            return
+        }
         if Self.currentSpeechStatus() == .denied {
             openSystemSettings(.speechRecognition)
             return

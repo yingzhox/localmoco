@@ -2,11 +2,15 @@ import AppKit
 import ApplicationServices
 import CoreGraphics
 
-/// Strictly local snapshot of the frontmost macOS application at dictation start.
-struct LocalAppContext: Sendable {
+/// Strictly local snapshot of the frontmost macOS application and focused element at dictation start.
+struct LocalAppContext: @unchecked Sendable {
+    let processID: pid_t
     let appID: String
     let appName: String
     let surroundingText: String?
+    /// Original focused `AXUIElement` captured at session start so injection can verify
+    /// focus has not moved to another app or input field before inserting text.
+    let focusedElement: AXUIElement?
 }
 
 /// Reads active-application context and injects cleaned dictation text via `AXUIElement`,
@@ -21,36 +25,64 @@ enum ActiveAppContextReader {
 
     static func captureSnapshot(includeSurroundingText: Bool) -> LocalAppContext {
         guard let frontApp = NSWorkspace.shared.frontmostApplication else {
-            return LocalAppContext(appID: "", appName: "Unknown", surroundingText: nil)
+            return LocalAppContext(
+                processID: 0,
+                appID: "",
+                appName: "Unknown",
+                surroundingText: nil,
+                focusedElement: nil
+            )
         }
 
+        let pid = frontApp.processIdentifier
         let appID = frontApp.bundleIdentifier ?? ""
         let appName = frontApp.localizedName ?? "Unknown"
-        let surrounding = includeSurroundingText
-            ? readFocusedTextSnippet(expectedPID: frontApp.processIdentifier)
-            : nil
+        let focused = AXIsProcessTrusted() ? focusedUIElement(forPID: pid) : nil
+        let surrounding = includeSurroundingText ? readFocusedTextSnippet(focused: focused) : nil
 
         return LocalAppContext(
+            processID: pid,
             appID: appID,
             appName: appName,
-            surroundingText: surrounding
+            surroundingText: surrounding,
+            focusedElement: focused
         )
     }
 
-    /// Injects `text` at the current cursor position.
-    /// Returns `true` only if inserted via Accessibility or a trusted synthetic `⌘V`.
+    /// Injects `text` at the current cursor position only if focus still matches `expectedContext`.
+    /// Returns `false` if focus moved to a different app or input field, preventing unintended overwrites.
     @discardableResult
-    static func injectText(_ text: String) -> Bool {
+    static func injectText(_ text: String, expectedContext: LocalAppContext) -> Bool {
         guard !text.isEmpty, AXIsProcessTrusted() else { return false }
+        guard verifyFocusMatches(expectedContext) else { return false }
 
-        if injectViaAccessibility(text) {
+        if injectViaAccessibility(text, expectedPID: expectedContext.processID) {
             return true
         }
         return injectViaPasteboardFallback(text)
     }
 
-    private static func readFocusedTextSnippet(expectedPID: pid_t) -> String? {
-        guard AXIsProcessTrusted(), let focused = focusedUIElement(forPID: expectedPID) else { return nil }
+    private static func verifyFocusMatches(_ expected: LocalAppContext) -> Bool {
+        guard expected.processID > 0,
+              let currentApp = NSWorkspace.shared.frontmostApplication,
+              currentApp.processIdentifier == expected.processID
+        else {
+            return false
+        }
+
+        if let originalFocused = expected.focusedElement {
+            guard let currentFocused = focusedUIElement(forPID: expected.processID) else {
+                return false
+            }
+            if !CFEqual(originalFocused, currentFocused) {
+                return false
+            }
+        }
+        return true
+    }
+
+    private static func readFocusedTextSnippet(focused: AXUIElement?) -> String? {
+        guard let focused else { return nil }
 
         var selectedValue: CFTypeRef?
         if AXUIElementCopyAttributeValue(focused, kAXSelectedTextAttribute as CFString, &selectedValue) == .success,
@@ -94,8 +126,8 @@ enum ActiveAppContextReader {
         return String(full.suffix(maxSurroundingChars))
     }
 
-    private static func injectViaAccessibility(_ text: String) -> Bool {
-        guard let focused = focusedUIElement() else { return false }
+    private static func injectViaAccessibility(_ text: String, expectedPID: pid_t) -> Bool {
+        guard let focused = focusedUIElement(forPID: expectedPID) else { return false }
         let result = AXUIElementSetAttributeValue(
             focused,
             kAXSelectedTextAttribute as CFString,

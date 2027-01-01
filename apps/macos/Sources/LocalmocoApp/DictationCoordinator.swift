@@ -178,7 +178,13 @@ final class DictationCoordinator {
         audioCapture.onAudioBuffer = nil
 
         let samples = audioCapture.stopAndDrainSamples()
-        let context = activeContext ?? LocalAppContext(appID: "", appName: "Unknown", surroundingText: nil)
+        let context = activeContext ?? LocalAppContext(
+            processID: 0,
+            appID: "",
+            appName: "Unknown",
+            surroundingText: nil,
+            focusedElement: nil
+        )
         let speechGen = activeSpeechGeneration
         activeSpeechGeneration = nil
         activeContext = nil
@@ -232,7 +238,8 @@ final class DictationCoordinator {
                         : DictationResult(
                             rawText: speechOut.text,
                             cleanedText: cleanup.cleanedText,
-                            shouldInject: true
+                            // Only auto-insert finalized transcripts; incomplete/timed-out hypotheses stay in history.
+                            shouldInject: speechOut.isFinal
                         )
                 } else {
                     result = nil
@@ -266,7 +273,9 @@ final class DictationCoordinator {
                     cleanedText: result.cleanedText
                 )
 
-                if result.shouldInject, ActiveAppContextReader.injectText(result.cleanedText) {
+                if result.shouldInject,
+                   ActiveAppContextReader.injectText(result.cleanedText, expectedContext: context)
+                {
                     self.appState.hudState = .inserted(appName: context.appName, latencyMs: latencyMs)
                 } else {
                     self.appState.hudState = .captured(appName: context.appName, latencyMs: latencyMs)

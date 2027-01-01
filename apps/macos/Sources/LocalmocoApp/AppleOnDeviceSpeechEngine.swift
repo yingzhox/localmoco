@@ -6,12 +6,16 @@ import Speech
 struct SpeechRecognitionOutput: Sendable {
     let text: String
     let confidence: Float
+    /// `true` only when the recognizer delivered a final result without error.
+    /// Partial/timeout/error hypotheses set `isFinal = false` so callers avoid auto-inserting incomplete text.
+    let isFinal: Bool
 }
 
 enum OnDeviceSpeechError: Error, Sendable {
     case unauthorized
     case recognizerUnavailable
     case onDeviceUnsupported
+    case unsupportedLanguageMode
 }
 
 /// 100% on-device macOS streaming ASR engine backed by `SFSpeechRecognizer`
@@ -27,6 +31,7 @@ final class AppleOnDeviceSpeechEngine: @unchecked Sendable {
         var latestText: String = ""
         var latestConfidence: Float = 0.90
         var isFinal: Bool = false
+        var completedCleanly: Bool = false
         var finishContinuation: CheckedContinuation<SpeechRecognitionOutput?, Never>?
     }
 
@@ -41,7 +46,9 @@ final class AppleOnDeviceSpeechEngine: @unchecked Sendable {
             throw OnDeviceSpeechError.unauthorized
         }
 
-        let locale = Self.locale(for: languageMode)
+        guard let locale = Self.supportedLocale(for: languageMode) else {
+            throw OnDeviceSpeechError.unsupportedLanguageMode
+        }
         guard let recognizer = SFSpeechRecognizer(locale: locale), recognizer.isAvailable else {
             throw OnDeviceSpeechError.recognizerUnavailable
         }
@@ -67,6 +74,7 @@ final class AppleOnDeviceSpeechEngine: @unchecked Sendable {
             s.latestText = ""
             s.latestConfidence = 0.90
             s.isFinal = false
+            s.completedCleanly = false
             return s.generation
         }
 
@@ -114,7 +122,15 @@ final class AppleOnDeviceSpeechEngine: @unchecked Sendable {
                 guard s.generation == generation else { return .some(nil) }
                 if s.isFinal {
                     let text = s.latestText.trimmingCharacters(in: .whitespacesAndNewlines)
-                    return .some(text.isEmpty ? nil : SpeechRecognitionOutput(text: text, confidence: s.latestConfidence))
+                    return .some(
+                        text.isEmpty
+                            ? nil
+                            : SpeechRecognitionOutput(
+                                text: text,
+                                confidence: s.latestConfidence,
+                                isFinal: s.completedCleanly
+                            )
+                    )
                 }
                 s.finishContinuation = continuation
                 return .none
@@ -146,6 +162,7 @@ final class AppleOnDeviceSpeechEngine: @unchecked Sendable {
                 s.finishContinuation = nil
                 s.latestText = ""
                 s.isFinal = false
+                s.completedCleanly = false
                 return (req, task, cont)
             }
 
@@ -176,13 +193,18 @@ final class AppleOnDeviceSpeechEngine: @unchecked Sendable {
                         partialToEmit = text
                     }
                 }
-                if result.isFinal {
+                if result.isFinal && error == nil {
                     s.isFinal = true
+                    s.completedCleanly = true
                     if let cont = s.finishContinuation {
                         s.finishContinuation = nil
                         let out = s.latestText.isEmpty
                             ? nil
-                            : SpeechRecognitionOutput(text: s.latestText, confidence: s.latestConfidence)
+                            : SpeechRecognitionOutput(
+                                text: s.latestText,
+                                confidence: s.latestConfidence,
+                                isFinal: true
+                            )
                         continuationToResume = (cont, out)
                     }
                 }
@@ -190,11 +212,16 @@ final class AppleOnDeviceSpeechEngine: @unchecked Sendable {
 
             if error != nil {
                 s.isFinal = true
+                s.completedCleanly = false
                 if let cont = s.finishContinuation {
                     s.finishContinuation = nil
                     let out = s.latestText.isEmpty
                         ? nil
-                        : SpeechRecognitionOutput(text: s.latestText, confidence: s.latestConfidence)
+                        : SpeechRecognitionOutput(
+                            text: s.latestText,
+                            confidence: s.latestConfidence,
+                            isFinal: false
+                        )
                     continuationToResume = (cont, out)
                 }
             }
@@ -218,7 +245,7 @@ final class AppleOnDeviceSpeechEngine: @unchecked Sendable {
                 let text = s.latestText.trimmingCharacters(in: .whitespacesAndNewlines)
                 let out = text.isEmpty
                     ? nil
-                    : SpeechRecognitionOutput(text: text, confidence: s.latestConfidence)
+                    : SpeechRecognitionOutput(text: text, confidence: s.latestConfidence, isFinal: false)
                 return (cont, out)
             }
 
@@ -234,14 +261,14 @@ final class AppleOnDeviceSpeechEngine: @unchecked Sendable {
         return sum / Float(confidences.count)
     }
 
-    private static func locale(for mode: LanguageModeOption) -> Locale {
+    /// Apple's `SFSpeechRecognizer` binds to one fixed locale per instance and does not
+    /// perform true multilingual auto-detection or bilingual code-switching.
+    private static func supportedLocale(for mode: LanguageModeOption) -> Locale? {
         switch mode {
         case .english:
             Locale(identifier: "en-US")
-        case .autoDetect:
-            Locale.current
-        case .codeSwitchZhEn:
-            Locale(identifier: "zh-CN")
+        case .autoDetect, .codeSwitchZhEn:
+            nil
         }
     }
 }

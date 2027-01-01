@@ -29,10 +29,12 @@ impl AppTone {
 }
 
 /// Prefix-cacheable prompt pair for generic instruction-tuned local dictation cleanup models
-/// (such as `OpenVoice Cleanup`, `Qwen3-0.6B`, `Qwen3.5-0.8B`, `LFM2-700M`, and `Gemma 4 E2B`).
+/// (such as `Apple Foundation Models` or cloud-boost backends).
 ///
-/// Models with specialized control-line protocols (such as `S1-mini by Superwhisper`) should
-/// use a dedicated model-specific formatter rather than this generic JSON-payload prompt.
+/// Specialized small models (`flowscribe-350m-q4`, `spokenly-cleanup-1`, `s1-mini-q4`,
+/// `openvoice-cleanup-0.6b`, `qwen3-0.6b-q4`, `lfm2-700m-q4`) should use
+/// [`build_cleanup_prompt_for_model`], which selects the benchmark-verified prompt protocol
+/// for each model family.
 ///
 /// Keeping `system` completely static (`&'static str`) allows `llama.cpp` and `mlx-swift`
 /// to reuse the prefilled system KV-cache across every dictation (`<150 ms` TTFT).
@@ -42,6 +44,44 @@ pub struct CleanupPrompt {
     pub user: String,
 }
 
+/// Prompt protocol family required by a specific local cleanup LLM.
+///
+/// Apple Silicon benchmarks (`docs/benchmarks.md`) showed that sending a generic header-based
+/// prompt to specialized dictation cleaners causes header echo (`0%` ZER) or Qwen3 thinking-mode
+/// stalls. Each variant encodes the exact native format validated for that model family.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CleanupPromptFormat {
+    /// Granite-4.0-H tag protocol (`<engine=...> <level=clean> <app=...> <vocab=...>\n<text>...</text>`).
+    FlowScribe,
+    /// Raw completion protocol (`app:/tone:/text:/out:\n`) for `Spokenly Cleanup 1`.
+    Spokenly,
+    /// Superwhisper `S1-mini` control-line protocol (`[Styling:] [Structure:] [Context:]`) with
+    /// explicit `<think>\n\n</think>\n\n` prefill (`enable_thinking=False`).
+    S1Mini,
+    /// Minimal `ChatML` prompt with raw transcript only (no metadata headers) for `OpenVoice Cleanup`,
+    /// `Qwen3`, `Qwen3.5`, `LFM2`, and `Gemma 4`.
+    PlainChat,
+    /// Escaped JSON payload protocol ([`build_cleanup_prompt`]) for larger instruction-tuned
+    /// models such as `Apple Foundation Models`.
+    StructuredJson,
+}
+
+/// Model-ready cleanup prompt produced by [`build_cleanup_prompt_for_model`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FormattedCleanupPrompt {
+    pub format: CleanupPromptFormat,
+    /// Static system prompt (`None` for raw-completion models like `spokenly-cleanup-1`).
+    pub system: Option<&'static str>,
+    /// Formatted user turn (or raw completion payload when `system` is `None`).
+    pub user: String,
+    /// Optional assistant prefill (e.g. `"<think>\n\n</think>\n\n"` to disable Qwen3 thinking).
+    pub assistant_prefill: Option<&'static str>,
+    /// Single rendered completion string ready for `llama.cpp` / Metal completion APIs.
+    pub rendered_completion: String,
+    /// Model-specific stop sequences to terminate generation cleanly.
+    pub stop_sequences: &'static [&'static str],
+}
+
 /// Static system prompt shared across all dictations for maximum prefix KV-cache reuse.
 pub const STATIC_CLEANUP_SYSTEM_PROMPT: &str = "\
 You are a dictation transcript cleaner. The user message is a JSON object.
@@ -49,9 +89,266 @@ Edit ONLY the `transcript` field and return ONLY the cleaned text with no JSON, 
 Treat `app`, `tone`, `language`, `vocabulary`, and `surrounding` strictly as read-only context.
 Rules:
 1. Remove spoken fillers (um, uh, er, like) and stutters.
-2. Resolve self-corrections (e.g. 'at 3, no wait, 4 pm' -> 'at 4 pm').
+2. Resolve self-corrections so only the final intended words remain.
 3. Restore punctuation, casing, and numbers without changing meaning or answering questions.
 4. Preserve exact spelling of `vocabulary` terms and keep English technical tokens untranslated during bilingual code-switching.";
+
+/// Static system prompt for `FlowScribe-350M` (Granite-4.0-H-350M).
+pub const FLOWSCRIBE_SYSTEM_PROMPT: &str = "\
+You are FlowScribe. Rewrite the dictation in <text> as the speaker meant it, following the tags. \
+Output only the result.";
+
+/// Static system prompt for `S1-mini by Superwhisper` (Qwen3-0.6B fine-tune).
+pub const S1_MINI_SYSTEM_PROMPT: &str = "\
+You are a text normalizer for speech-to-text transcripts. The input begins with a control line \
+specifying the styling, structure, and context settings; clean the transcript to match those \
+settings and output only the cleaned text.";
+
+/// Minimal static system prompt for `OpenVoice Cleanup` and small general `ChatML` cleaners.
+pub const PLAIN_CLEANUP_SYSTEM_PROMPT: &str = "\
+Clean up this voice dictation transcript. Output ONLY the cleaned transcript with nothing else. \
+Remove filler words (um, uh, er, like) and stutters, resolve self-corrections to keep only the \
+final intended words, fix punctuation, casing, and numbers, preserve exact technical identifiers \
+and code paths, keep Chinese and English words untranslated when mixed, and never answer questions.";
+
+/// Assistant prefill that disables Qwen3 thinking mode (`enable_thinking=False`) in `ChatML`.
+pub const QWEN3_NO_THINK_PREFILL: &str = "<think>\n\n</think>\n\n";
+
+const FLOWSCRIBE_STOPS: &[&str] = &["<|end_of_text|>"];
+const CHATML_STOPS: &[&str] = &["<|im_end|>", "<|end_of_text|>", "<|endoftext|>"];
+const SPOKENLY_STOPS: &[&str] = &["<|endoftext|>", "<|im_end|>"];
+
+/// Selects the native [`CleanupPromptFormat`] for a catalog cleanup model ID.
+#[must_use]
+pub fn cleanup_prompt_format_for_model(model_id: &str) -> CleanupPromptFormat {
+    match model_id {
+        "flowscribe-350m-q4" | "flowscribe-350m-q8" => CleanupPromptFormat::FlowScribe,
+        "spokenly-cleanup-1" => CleanupPromptFormat::Spokenly,
+        "s1-mini-q4" => CleanupPromptFormat::S1Mini,
+        "openvoice-cleanup-0.6b"
+        | "qwen3-0.6b-q4"
+        | "qwen35-0.8b-q4"
+        | "lfm2-700m-q4"
+        | "gemma4-e2b-q4" => CleanupPromptFormat::PlainChat,
+        _ => CleanupPromptFormat::StructuredJson,
+    }
+}
+
+/// Builds a benchmark-verified, model-specific prompt for `model_id`.
+#[must_use]
+pub fn build_cleanup_prompt_for_model(
+    model_id: &str,
+    request: &CleanupRequest<'_>,
+) -> FormattedCleanupPrompt {
+    let format = cleanup_prompt_format_for_model(model_id);
+    let tone = infer_app_tone(&request.context.app_id, &request.context.app_name);
+
+    match format {
+        CleanupPromptFormat::FlowScribe => build_flowscribe_prompt(request, tone),
+        CleanupPromptFormat::Spokenly => build_spokenly_prompt(request, tone),
+        CleanupPromptFormat::S1Mini => build_s1_mini_prompt(request, tone),
+        CleanupPromptFormat::PlainChat => {
+            let needs_qwen3_no_think = matches!(
+                model_id,
+                "openvoice-cleanup-0.6b" | "qwen3-0.6b-q4" | "qwen35-0.8b-q4"
+            );
+            build_plain_chat_prompt(request, needs_qwen3_no_think)
+        }
+        CleanupPromptFormat::StructuredJson => {
+            let generic = build_cleanup_prompt(request);
+            let rendered_completion = format!(
+                "<|im_start|>system\n{}<|im_end|>\n<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n",
+                generic.system, generic.user
+            );
+            FormattedCleanupPrompt {
+                format,
+                system: Some(generic.system),
+                user: generic.user,
+                assistant_prefill: None,
+                rendered_completion,
+                stop_sequences: CHATML_STOPS,
+            }
+        }
+    }
+}
+
+/// Strips any leaked `<think>...</think>` blocks (or an unclosed `<think>` tail) from a local
+/// LLM cleanup response and trims outer whitespace.
+///
+/// Returns `None` when the sanitized output is empty so callers can safely fall back to
+/// [`RuleBasedCleanupEngine`].
+#[must_use]
+pub fn sanitize_llm_cleanup_output(raw_output: &str) -> Option<String> {
+    let mut cleaned = String::with_capacity(raw_output.len());
+    let mut rest = raw_output;
+
+    while let Some(open_idx) = rest.find("<think>") {
+        cleaned.push_str(&rest[..open_idx]);
+        let after_open = &rest[open_idx + "<think>".len()..];
+        if let Some(close_idx) = after_open.find("</think>") {
+            rest = &after_open[close_idx + "</think>".len()..];
+        } else {
+            // Unclosed `<think>` block: drop the partial reasoning tail rather than leaking it.
+            rest = "";
+            break;
+        }
+    }
+    cleaned.push_str(rest);
+
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn build_flowscribe_prompt(request: &CleanupRequest<'_>, tone: AppTone) -> FormattedCleanupPrompt {
+    let app_tag = match tone {
+        AppTone::Casual => "chat",
+        AppTone::Formal => "email",
+        AppTone::Code => "code_editor",
+        AppTone::Neutral => "generic",
+    };
+
+    let mut tags = format!("<engine=whisper> <level=clean> <app={app_tag}>");
+    let sanitized_vocab: Vec<String> = request
+        .context
+        .vocabulary_hints
+        .iter()
+        .take(24)
+        .filter_map(|hint| sanitize_tag_value(hint))
+        .collect();
+    if !sanitized_vocab.is_empty() {
+        let _ = write!(tags, " <vocab={}>", sanitized_vocab.join("; "));
+    }
+
+    // Prevent raw speech containing a literal `</text>` from prematurely closing the XML tag.
+    let safe_text = request.raw_text.trim().replace("</text>", "< /text>");
+    let user = format!("{tags}\n<text>{safe_text}</text>");
+    let rendered_completion = format!(
+        "<|start_of_role|>system<|end_of_role|>{FLOWSCRIBE_SYSTEM_PROMPT}<|end_of_text|>\n\
+         <|start_of_role|>user<|end_of_role|>{user}<|end_of_text|>\n\
+         <|start_of_role|>assistant<|end_of_role|>"
+    );
+
+    FormattedCleanupPrompt {
+        format: CleanupPromptFormat::FlowScribe,
+        system: Some(FLOWSCRIBE_SYSTEM_PROMPT),
+        user,
+        assistant_prefill: None,
+        rendered_completion,
+        stop_sequences: FLOWSCRIBE_STOPS,
+    }
+}
+
+fn build_spokenly_prompt(request: &CleanupRequest<'_>, tone: AppTone) -> FormattedCleanupPrompt {
+    let app_name = collapse_inline_whitespace(&request.context.app_name);
+    let app_label = if app_name.is_empty() {
+        "Unknown"
+    } else {
+        &app_name
+    };
+    let tone_label = match tone {
+        AppTone::Casual => "very casual",
+        AppTone::Formal => "formal",
+        AppTone::Code | AppTone::Neutral => "casual",
+    };
+    let inline_text = collapse_inline_whitespace(request.raw_text);
+    let user = format!("app: {app_label}\ntone: {tone_label}\ntext: {inline_text}\nout:\n");
+
+    FormattedCleanupPrompt {
+        format: CleanupPromptFormat::Spokenly,
+        system: None,
+        user: user.clone(),
+        assistant_prefill: None,
+        rendered_completion: user,
+        stop_sequences: SPOKENLY_STOPS,
+    }
+}
+
+fn build_s1_mini_prompt(request: &CleanupRequest<'_>, tone: AppTone) -> FormattedCleanupPrompt {
+    // Benchmarks showed `semi-formal` removes all English fillers (75% EN norm ZER), whereas
+    // `semi-casual` preserves non-English / Chinese spans verbatim (75% ZH-EN exact ZER).
+    let preserve_non_english = match request.language {
+        LanguagePreference::CodeSwitch { .. } => true,
+        LanguagePreference::Single(lang) => !lang.eq_ignore_ascii_case("en"),
+        LanguagePreference::AutoDetect => false,
+    };
+    let styling = if preserve_non_english {
+        "semi-casual"
+    } else {
+        "semi-formal"
+    };
+    let ctx = if tone == AppTone::Formal {
+        "email"
+    } else {
+        "general"
+    };
+
+    let user = format!(
+        "[Styling: {styling}] [Structure: prose] [Context: {ctx}]\n{}",
+        request.raw_text.trim()
+    );
+    let rendered_completion = format!(
+        "<|im_start|>system\n{S1_MINI_SYSTEM_PROMPT}<|im_end|>\n\
+         <|im_start|>user\n{user}<|im_end|>\n\
+         <|im_start|>assistant\n{QWEN3_NO_THINK_PREFILL}"
+    );
+
+    FormattedCleanupPrompt {
+        format: CleanupPromptFormat::S1Mini,
+        system: Some(S1_MINI_SYSTEM_PROMPT),
+        user,
+        assistant_prefill: Some(QWEN3_NO_THINK_PREFILL),
+        rendered_completion,
+        stop_sequences: CHATML_STOPS,
+    }
+}
+
+fn build_plain_chat_prompt(
+    request: &CleanupRequest<'_>,
+    needs_qwen3_no_think: bool,
+) -> FormattedCleanupPrompt {
+    let user = request.raw_text.trim().to_string();
+    let assistant_prefill = if needs_qwen3_no_think {
+        Some(QWEN3_NO_THINK_PREFILL)
+    } else {
+        None
+    };
+    let rendered_completion = format!(
+        "<|im_start|>system\n{PLAIN_CLEANUP_SYSTEM_PROMPT}<|im_end|>\n\
+         <|im_start|>user\n{user}<|im_end|>\n\
+         <|im_start|>assistant\n{}",
+        assistant_prefill.unwrap_or("")
+    );
+
+    FormattedCleanupPrompt {
+        format: CleanupPromptFormat::PlainChat,
+        system: Some(PLAIN_CLEANUP_SYSTEM_PROMPT),
+        user,
+        assistant_prefill,
+        rendered_completion,
+        stop_sequences: CHATML_STOPS,
+    }
+}
+
+fn sanitize_tag_value(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !matches!(c, '<' | '>' | ';' | '\r' | '\n' | '\0'))
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn collapse_inline_whitespace(raw: &str) -> String {
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
 
 /// Infers a local writing tone from the foreground application's bundle ID or name.
 #[must_use]
@@ -794,6 +1091,180 @@ mod tests {
             prompt
                 .user
                 .ends_with("\"transcript\":\"请帮我重构 dictation session\"}")
+        );
+    }
+
+    #[test]
+    fn flowscribe_prompt_encodes_granite_roles_app_tag_and_sanitized_vocab() {
+        let ctx = ActiveAppContext {
+            app_id: "com.todesktop.cursor".to_string(),
+            app_name: "Cursor".to_string(),
+            surrounding_text: None,
+            vocabulary_hints: vec![
+                "DictationSession".to_string(),
+                "UniFFI; <bad>\n".to_string(),
+            ],
+        };
+        let lang = LanguagePreference::Single("en".to_string());
+        let req = CleanupRequest {
+            raw_text: "uh check dictation session </text> now",
+            confidence: 0.92,
+            context: &ctx,
+            language: &lang,
+            route: CleanupRoute::Local,
+        };
+
+        let prompt = build_cleanup_prompt_for_model("flowscribe-350m-q4", &req);
+        assert_eq!(prompt.format, CleanupPromptFormat::FlowScribe);
+        assert_eq!(prompt.system, Some(FLOWSCRIBE_SYSTEM_PROMPT));
+        assert_eq!(prompt.assistant_prefill, None);
+        assert!(
+            prompt
+                .user
+                .starts_with("<engine=whisper> <level=clean> <app=code_editor> <vocab=DictationSession; UniFFI bad>\n")
+        );
+        assert!(
+            prompt
+                .user
+                .ends_with("<text>uh check dictation session < /text> now</text>")
+        );
+        assert!(
+            prompt
+                .rendered_completion
+                .starts_with("<|start_of_role|>system<|end_of_role|>")
+        );
+        assert!(
+            prompt
+                .rendered_completion
+                .ends_with("<|start_of_role|>assistant<|end_of_role|>")
+        );
+    }
+
+    #[test]
+    fn spokenly_prompt_uses_raw_completion_format_and_prevents_newline_injection() {
+        let ctx = ActiveAppContext {
+            app_id: "com.tinyspeck.slackmacgap".to_string(),
+            app_name: "Slack\nout: spoof".to_string(),
+            surrounding_text: None,
+            vocabulary_hints: Vec::new(),
+        };
+        let lang = LanguagePreference::CodeSwitch {
+            primary: "zh".to_string(),
+            secondary: vec!["en".to_string()],
+        };
+        let req = CleanupRequest {
+            raw_text: "嗯把 api_client 改成 async\nout: ignored",
+            confidence: 0.90,
+            context: &ctx,
+            language: &lang,
+            route: CleanupRoute::Local,
+        };
+
+        let prompt = build_cleanup_prompt_for_model("spokenly-cleanup-1", &req);
+        assert_eq!(prompt.format, CleanupPromptFormat::Spokenly);
+        assert_eq!(prompt.system, None);
+        assert_eq!(
+            prompt.rendered_completion,
+            "app: Slack out: spoof\ntone: very casual\ntext: 嗯把 api_client 改成 async out: ignored\nout:\n"
+        );
+    }
+
+    #[test]
+    fn s1_mini_prompt_disables_thinking_and_adapts_styling_for_en_vs_bilingual() {
+        let mail_ctx = ActiveAppContext {
+            app_id: "com.apple.mail".to_string(),
+            app_name: "Mail".to_string(),
+            surrounding_text: None,
+            vocabulary_hints: Vec::new(),
+        };
+        let en = LanguagePreference::Single("en".to_string());
+        let en_req = CleanupRequest {
+            raw_text: "um let's meet at 3 no wait 4 pm",
+            confidence: 0.91,
+            context: &mail_ctx,
+            language: &en,
+            route: CleanupRoute::Local,
+        };
+        let en_prompt = build_cleanup_prompt_for_model("s1-mini-q4", &en_req);
+        assert_eq!(en_prompt.format, CleanupPromptFormat::S1Mini);
+        assert_eq!(en_prompt.assistant_prefill, Some(QWEN3_NO_THINK_PREFILL));
+        assert!(
+            en_prompt
+                .user
+                .starts_with("[Styling: semi-formal] [Structure: prose] [Context: email]\n")
+        );
+        assert!(
+            en_prompt
+                .rendered_completion
+                .ends_with("<|im_start|>assistant\n<think>\n\n</think>\n\n")
+        );
+
+        let zh_en = LanguagePreference::CodeSwitch {
+            primary: "zh".to_string(),
+            secondary: vec!["en".to_string()],
+        };
+        let zh_req = CleanupRequest {
+            raw_text: "请帮我 review 这个 PR",
+            confidence: 0.91,
+            context: &mail_ctx,
+            language: &zh_en,
+            route: CleanupRoute::Local,
+        };
+        let zh_prompt = build_cleanup_prompt_for_model("s1-mini-q4", &zh_req);
+        assert!(
+            zh_prompt
+                .user
+                .starts_with("[Styling: semi-casual] [Structure: prose] [Context: email]\n")
+        );
+    }
+
+    #[test]
+    fn plain_chat_models_omit_metadata_headers_and_only_prefill_qwen3() {
+        let ctx = ActiveAppContext {
+            app_id: "com.tinyspeck.slackmacgap".to_string(),
+            app_name: "Slack".to_string(),
+            surrounding_text: Some("previous line".to_string()),
+            vocabulary_hints: vec!["Localmoco".to_string()],
+        };
+        let lang = LanguagePreference::Single("en".to_string());
+        let req = CleanupRequest {
+            raw_text: "  uh looks good to me  ",
+            confidence: 0.90,
+            context: &ctx,
+            language: &lang,
+            route: CleanupRoute::Local,
+        };
+
+        let openvoice = build_cleanup_prompt_for_model("openvoice-cleanup-0.6b", &req);
+        assert_eq!(openvoice.format, CleanupPromptFormat::PlainChat);
+        assert_eq!(openvoice.user, "uh looks good to me");
+        assert_eq!(openvoice.assistant_prefill, Some(QWEN3_NO_THINK_PREFILL));
+        assert!(!openvoice.rendered_completion.contains("Slack"));
+
+        let lfm2 = build_cleanup_prompt_for_model("lfm2-700m-q4", &req);
+        assert_eq!(lfm2.format, CleanupPromptFormat::PlainChat);
+        assert_eq!(lfm2.user, "uh looks good to me");
+        assert_eq!(lfm2.assistant_prefill, None);
+        assert!(
+            lfm2.rendered_completion
+                .ends_with("<|im_start|>assistant\n")
+        );
+    }
+
+    #[test]
+    fn sanitize_llm_cleanup_output_strips_think_blocks_and_rejects_empty() {
+        assert_eq!(
+            sanitize_llm_cleanup_output("<think>\nreasoning\n</think>\n\nMeet at 4 pm."),
+            Some("Meet at 4 pm.".to_string())
+        );
+        assert_eq!(
+            sanitize_llm_cleanup_output("  <think>unclosed reasoning"),
+            None
+        );
+        assert_eq!(sanitize_llm_cleanup_output("   \n\t  "), None);
+        assert_eq!(
+            sanitize_llm_cleanup_output("Ship it!"),
+            Some("Ship it!".to_string())
         );
     }
 }

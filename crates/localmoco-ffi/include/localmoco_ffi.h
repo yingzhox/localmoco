@@ -33,6 +33,19 @@ typedef struct LocalmocoSessionHandle LocalmocoSessionHandle;
 #define LOCALMOCO_MODEL_BUILTIN 3
 #define LOCALMOCO_MODEL_UNKNOWN 255
 
+/* Cleanup prompt protocol wire constants. */
+#define LOCALMOCO_PROMPT_FLOWSCRIBE 0
+#define LOCALMOCO_PROMPT_SPOKENLY 1
+#define LOCALMOCO_PROMPT_S1_MINI 2
+#define LOCALMOCO_PROMPT_PLAIN_CHAT 3
+#define LOCALMOCO_PROMPT_STRUCTURED_JSON 4
+
+/* Catalog metric provenance wire constants. */
+#define LOCALMOCO_METRIC_SOURCE_MEASURED 0
+#define LOCALMOCO_METRIC_SOURCE_REFERENCE 1
+#define LOCALMOCO_METRIC_SOURCE_BASELINE 2
+#define LOCALMOCO_METRIC_SOURCE_NONE 255
+
 /* Static NUL-terminated crate version string (do not free). */
 const char *localmoco_core_version(void);
 
@@ -190,6 +203,44 @@ bool localmoco_cleanup_text_v2(
     float cloud_threshold,
     char **out_cleaned,
     uint8_t *out_route
+);
+
+/* Builds a model-specific rendered completion prompt for `model_id` using `localmoco-core`'s
+ * empirically validated prompt adapters.
+ * `*out_rendered_prompt` is an owned UTF-8 string that must be freed with `localmoco_string_free`. */
+bool localmoco_build_cleanup_prompt(
+    const char *model_id,
+    const char *raw_text,
+    const char *app_id,
+    const char *app_name,
+    const char *surrounding_text,
+    const char *window_title,
+    const char *vocabulary_hints,
+    uint8_t lang_mode,
+    uint8_t *out_format,
+    char **out_rendered_prompt
+);
+
+/* Strips leaked `<think>...</think>` blocks and outer whitespace from a local LLM response.
+ * Returns true and writes `*out_cleaned` (must be freed) when non-empty; returns false when
+ * null or empty after sanitization so callers can fall back to deterministic rules. */
+bool localmoco_sanitize_llm_output(
+    const char *raw_output,
+    char **out_cleaned
+);
+
+/* Reads authoritative active RAM, latency, and benchmark metrics for `model_id` from
+ * `localmoco-core`'s built-in catalog. When metrics are absent, `*out_metric_source` is set to
+ * `LOCALMOCO_METRIC_SOURCE_NONE` and `*out_quality_label` is NULL. Any non-null `*out_quality_label`
+ * must be freed with `localmoco_string_free`. */
+bool localmoco_model_metrics(
+    const char *model_id,
+    uint32_t *out_active_ram_mb,
+    uint32_t *out_typical_latency_ms,
+    uint8_t *out_quality_score,
+    uint8_t *out_speed_score,
+    uint8_t *out_metric_source,
+    char **out_quality_label
 );
 
 #ifdef __cplusplus

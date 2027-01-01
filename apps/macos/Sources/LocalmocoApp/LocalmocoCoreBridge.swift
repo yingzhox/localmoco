@@ -225,6 +225,141 @@ enum LocalmocoCore {
             isCloudBoost: route == UInt8(LOCALMOCO_ROUTE_CLOUD_BOOST)
         )
     }
+
+    enum CleanupPromptFormat: UInt8, Equatable, Sendable {
+        case flowScribe = 0
+        case spokenly = 1
+        case s1Mini = 2
+        case plainChat = 3
+        case structuredJson = 4
+    }
+
+    struct FormattedCleanupPrompt: Equatable, Sendable {
+        let format: CleanupPromptFormat
+        let renderedCompletion: String
+    }
+
+    static func buildCleanupPrompt(
+        modelID: String,
+        rawText: String,
+        context: LocalAppContext,
+        vocabularyHints: [String] = [],
+        languageMode: LanguageModeOption
+    ) -> FormattedCleanupPrompt? {
+        var formatCode: UInt8 = 0
+        var promptPtr: UnsafeMutablePointer<CChar>?
+        let joinedHints: String? = vocabularyHints.isEmpty ? nil : vocabularyHints.joined(separator: "\n")
+
+        let ok = modelID.withCString { modelPtr in
+            rawText.withCString { rawPtr in
+                context.appID.withCString { appIDPtr in
+                    context.appName.withCString { appNamePtr in
+                        withOptionalCString(context.surroundingText) { surroundingPtr in
+                            withOptionalCString(context.windowTitle) { windowTitlePtr in
+                                withOptionalCString(joinedHints) { hintsPtr in
+                                    localmoco_build_cleanup_prompt(
+                                        modelPtr,
+                                        rawPtr,
+                                        appIDPtr,
+                                        appNamePtr,
+                                        surroundingPtr,
+                                        windowTitlePtr,
+                                        hintsPtr,
+                                        languageMode.ffiCode,
+                                        &formatCode,
+                                        &promptPtr
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        defer {
+            if let promptPtr {
+                localmoco_string_free(promptPtr)
+            }
+        }
+
+        guard ok, let promptPtr else { return nil }
+        let format = CleanupPromptFormat(rawValue: formatCode) ?? .structuredJson
+        return FormattedCleanupPrompt(
+            format: format,
+            renderedCompletion: String(cString: promptPtr)
+        )
+    }
+
+    static func sanitizeLLMOutput(_ rawOutput: String) -> String? {
+        var cleanedPtr: UnsafeMutablePointer<CChar>?
+        let ok = rawOutput.withCString { rawPtr in
+            localmoco_sanitize_llm_output(rawPtr, &cleanedPtr)
+        }
+        defer {
+            if let cleanedPtr {
+                localmoco_string_free(cleanedPtr)
+            }
+        }
+        guard ok, let cleanedPtr else { return nil }
+        return String(cString: cleanedPtr)
+    }
+
+    struct CatalogModelMetricsSnapshot: Sendable {
+        let activeRamMB: Int
+        let typicalLatencyMs: Int
+        let metrics: ModelMetrics?
+    }
+
+    static func modelMetrics(modelID: String) -> CatalogModelMetricsSnapshot? {
+        var activeRamMB: UInt32 = 0
+        var typicalLatencyMs: UInt32 = 0
+        var qualityScore: UInt8 = 0
+        var speedScore: UInt8 = 0
+        var sourceCode: UInt8 = UInt8(LOCALMOCO_METRIC_SOURCE_NONE)
+        var labelPtr: UnsafeMutablePointer<CChar>?
+
+        let ok = modelID.withCString { idPtr in
+            localmoco_model_metrics(
+                idPtr,
+                &activeRamMB,
+                &typicalLatencyMs,
+                &qualityScore,
+                &speedScore,
+                &sourceCode,
+                &labelPtr
+            )
+        }
+        defer {
+            if let labelPtr {
+                localmoco_string_free(labelPtr)
+            }
+        }
+
+        guard ok else { return nil }
+
+        let metrics: ModelMetrics?
+        if sourceCode != UInt8(LOCALMOCO_METRIC_SOURCE_NONE), let labelPtr {
+            let source: ModelMetricSource = switch sourceCode {
+            case UInt8(LOCALMOCO_METRIC_SOURCE_MEASURED): .measured
+            case UInt8(LOCALMOCO_METRIC_SOURCE_REFERENCE): .reference
+            default: .baseline
+            }
+            metrics = ModelMetrics(
+                qualityScore: Int(qualityScore),
+                speedScore: Int(speedScore),
+                qualityLabel: String(cString: labelPtr),
+                source: source
+            )
+        } else {
+            metrics = nil
+        }
+
+        return CatalogModelMetricsSnapshot(
+            activeRamMB: Int(activeRamMB),
+            typicalLatencyMs: Int(typicalLatencyMs),
+            metrics: metrics
+        )
+    }
 }
 
 /// Thread-safe RAII actor wrapping an opaque Rust `LocalmocoSessionHandle`.

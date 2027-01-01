@@ -220,17 +220,17 @@ struct SettingsView: View {
                 }
                 settingRow(
                     "Language Mode",
-                    subtitle: appState.languageMode == .english
-                        ? "Built-in Apple on-device speech supports English (en-US)."
-                        : "Built-in Apple speech is English-only; multilingual & code-switching require Qwen3-ASR.",
+                    subtitle: "Built-in Apple on-device speech supports English (en-US). Multilingual & EN + 中文 unlock with Qwen3-ASR.",
                     palette: palette
                 ) {
+                    let availableModes = LanguageModeOption.allCases.filter(\.isLiveBackendAvailable)
                     Picker("", selection: $appState.languageMode) {
-                        ForEach(LanguageModeOption.allCases) { mode in
+                        ForEach(availableModes) { mode in
                             Text(mode.rawValue).tag(mode)
                         }
                     }
                     .labelsHidden()
+                    .disabled(availableModes.count <= 1)
                     .frame(width: 195)
                 }
             }

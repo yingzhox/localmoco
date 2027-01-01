@@ -7,22 +7,30 @@ import Speech
 /// Modern macOS 26+ on-device streaming ASR engine backed by `SpeechAnalyzer` and
 /// `SpeechTranscriber` (zero app download, system-managed Apple Silicon assets).
 ///
-/// Call `prepareIfAvailable()` at launch so `start(languageMode:)` can synchronously
-/// verify readiness without blocking the push-to-talk hotkey path; when unavailable or
-/// not yet installed, `DictationCoordinator` falls back to `AppleOnDeviceSpeechEngine`.
+/// Audio tap handoff is allocation-free: `appendSamples16k` copies pre-converted 16 kHz floats
+/// into a preallocated bounded circular buffer and wakes a consumer task that handles format
+/// conversion and feeds a bounded `AsyncStream<AnalyzerInput>`.
 @available(macOS 26.0, *)
 final class AppleSpeechAnalyzerEngine: @unchecked Sendable {
+    private static let ringCapacity = 16_000 * 4 // 4 seconds bounded preallocated ring
+    private static let consumerChunkSize = 1_600 // 100 ms chunks
+
     private struct EngineState: @unchecked Sendable {
         var generation: UInt64 = 0
         var isAssetInstalled: Bool = false
         var targetFormat: AVAudioFormat?
-        var audioConverter: AVAudioConverter?
-        var inputContinuation: AsyncStream<AnalyzerInput>.Continuation?
+        var ringBuffer: [Float] = Array(repeating: 0, count: AppleSpeechAnalyzerEngine.ringCapacity)
+        var ringReadIndex: Int = 0
+        var ringWriteIndex: Int = 0
+        var ringCount: Int = 0
+        var wakeupContinuation: AsyncStream<Void>.Continuation?
         var analyzer: SpeechAnalyzer?
+        var feederTask: Task<Void, Never>?
         var consumerTask: Task<Void, Never>?
         var committedSegments: [String] = []
         var latestVolatile: String = ""
         var completedCleanly: Bool = false
+        var startupFailed: Bool = false
         var isFinished: Bool = false
         var finishContinuation: CheckedContinuation<SpeechRecognitionOutput?, Never>?
     }
@@ -32,23 +40,36 @@ final class AppleSpeechAnalyzerEngine: @unchecked Sendable {
     /// Called on `@MainActor` with `(generation, partialText)` whenever volatile or final words arrive.
     var onPartial: (@MainActor @Sendable (UInt64, String) -> Void)?
 
+    /// Called on `@MainActor` whenever `SpeechAnalyzer` readiness changes.
+    var onReadinessChanged: (@MainActor @Sendable (Bool) -> Void)?
+
     /// Asynchronously checks whether the on-device `en-US` `SpeechTranscriber` asset is
     /// already installed and resolves its preferred `AVAudioFormat`.
     func prepareIfAvailable() {
+        let readinessCallback = onReadinessChanged
         Task.detached(priority: .utility) { [weak self] in
             guard let self else { return }
             let locale = Locale(identifier: "en-US")
-            guard let supported = await SpeechTranscriber.supportedLocale(equivalentTo: locale) else {
-                return
+            let ready: Bool
+            var resolvedFormat: AVAudioFormat?
+
+            if let supported = await SpeechTranscriber.supportedLocale(equivalentTo: locale) {
+                let probe = SpeechTranscriber(locale: supported, preset: .progressiveTranscription)
+                let status = await AssetInventory.status(forModules: [probe])
+                if status == .installed {
+                    resolvedFormat = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [probe])
+                }
             }
-            let probe = SpeechTranscriber(locale: supported, preset: .progressiveTranscription)
-            let status = await AssetInventory.status(forModules: [probe])
-            guard status == .installed else { return }
-            let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [probe])
+            ready = (resolvedFormat != nil)
+
             self.state.withLockUnchecked { s in
-                s.isAssetInstalled = (format != nil)
-                s.targetFormat = format
-                s.audioConverter = nil
+                s.isAssetInstalled = ready
+                s.targetFormat = resolvedFormat
+            }
+            if let readinessCallback {
+                await MainActor.run {
+                    readinessCallback(ready)
+                }
             }
         }
     }
@@ -59,8 +80,10 @@ final class AppleSpeechAnalyzerEngine: @unchecked Sendable {
             throw OnDeviceSpeechError.unsupportedLanguageMode
         }
 
-        let isReady: Bool = state.withLockUnchecked { $0.isAssetInstalled && $0.targetFormat != nil }
-        guard isReady else {
+        let targetFormat: AVAudioFormat? = state.withLockUnchecked { s in
+            s.isAssetInstalled ? s.targetFormat : nil
+        }
+        guard let targetFormat else {
             throw OnDeviceSpeechError.recognizerUnavailable
         }
 
@@ -68,40 +91,95 @@ final class AppleSpeechAnalyzerEngine: @unchecked Sendable {
             locale: Locale(identifier: "en-US"),
             preset: .progressiveTranscription
         )
-        let (stream, continuation) = AsyncStream<AnalyzerInput>.makeStream()
+        let (analyzerStream, analyzerContinuation) = AsyncStream<AnalyzerInput>.makeStream(
+            bufferingPolicy: .bufferingNewest(32)
+        )
+        let (wakeupStream, wakeupContinuation) = AsyncStream<Void>.makeStream(
+            bufferingPolicy: .bufferingNewest(1)
+        )
         let analyzer = SpeechAnalyzer(modules: [transcriber])
 
-        let (generation, previousAnalyzer, previousContinuation, previousTask, previousFinish):
-            (UInt64, SpeechAnalyzer?, AsyncStream<AnalyzerInput>.Continuation?, Task<Void, Never>?, CheckedContinuation<SpeechRecognitionOutput?, Never>?) =
+        let (generation, previousAnalyzer, previousWakeup, previousFeeder, previousConsumer, previousFinish):
+            (UInt64, SpeechAnalyzer?, AsyncStream<Void>.Continuation?, Task<Void, Never>?, Task<Void, Never>?, CheckedContinuation<SpeechRecognitionOutput?, Never>?) =
             state.withLockUnchecked { s in
                 let prevAnalyzer = s.analyzer
-                let prevCont = s.inputContinuation
-                let prevTask = s.consumerTask
+                let prevWakeup = s.wakeupContinuation
+                let prevFeeder = s.feederTask
+                let prevConsumer = s.consumerTask
                 let prevFinish = s.finishContinuation
                 s.generation &+= 1
+                s.ringReadIndex = 0
+                s.ringWriteIndex = 0
+                s.ringCount = 0
                 s.analyzer = analyzer
-                s.inputContinuation = continuation
+                s.wakeupContinuation = wakeupContinuation
+                s.feederTask = nil
                 s.consumerTask = nil
                 s.finishContinuation = nil
                 s.committedSegments = []
                 s.latestVolatile = ""
                 s.completedCleanly = false
+                s.startupFailed = false
                 s.isFinished = false
-                return (s.generation, prevAnalyzer, prevCont, prevTask, prevFinish)
+                return (s.generation, prevAnalyzer, prevWakeup, prevFeeder, prevConsumer, prevFinish)
             }
 
-        previousContinuation?.finish()
-        previousTask?.cancel()
+        previousWakeup?.finish()
+        previousFeeder?.cancel()
+        previousConsumer?.cancel()
         previousFinish?.resume(returning: nil)
         if let previousAnalyzer {
             Task { await previousAnalyzer.cancelAndFinishNow() }
         }
 
+        // Consumer-side feeder task: drains preallocated 16 kHz ring buffer and converts off the audio tap.
+        let feederTask = Task.detached(priority: .userInitiated) { [weak self] in
+            defer { analyzerContinuation.finish() }
+            guard let self,
+                  let sourceFormat = AVAudioFormat(
+                      commonFormat: .pcmFormatFloat32,
+                      sampleRate: 16_000,
+                      channels: 1,
+                      interleaved: false
+                  )
+            else { return }
+
+            let converter = (sourceFormat == targetFormat)
+                ? nil
+                : AVAudioConverter(from: sourceFormat, to: targetFormat)
+            var scratch = [Float](repeating: 0, count: Self.consumerChunkSize)
+
+            let drainAllPending = {
+                while !Task.isCancelled {
+                    let count = self.drainRing(generation: generation, into: &scratch)
+                    guard count > 0 else { break }
+                    if let pcm = Self.makeTargetBuffer(
+                        samples: scratch,
+                        count: count,
+                        sourceFormat: sourceFormat,
+                        targetFormat: targetFormat,
+                        converter: converter
+                    ) {
+                        analyzerContinuation.yield(AnalyzerInput(buffer: pcm))
+                    }
+                }
+            }
+
+            for await _ in wakeupStream {
+                if Task.isCancelled { break }
+                drainAllPending()
+            }
+            if !Task.isCancelled {
+                drainAllPending()
+            }
+        }
+
         let partialCallback = onPartial
+        let readinessCallback = onReadinessChanged
         let consumerTask = Task { [weak self] in
             guard let self else { return }
             do {
-                try await analyzer.start(inputSequence: stream)
+                try await analyzer.start(inputSequence: analyzerStream)
                 for try await result in transcriber.results {
                     guard !Task.isCancelled else { break }
                     let piece = String(result.text.characters)
@@ -113,59 +191,68 @@ final class AppleSpeechAnalyzerEngine: @unchecked Sendable {
                         partialCallback: partialCallback
                     )
                 }
-                self.markStreamEnded(generation: generation, cleanly: true)
+                self.markStreamEnded(generation: generation, cleanly: true, startupFailed: false)
             } catch {
-                self.markStreamEnded(generation: generation, cleanly: false)
+                // Mark unavailable so subsequent dictations route directly to legacy SFSpeechRecognizer.
+                self.state.withLockUnchecked { s in
+                    s.isAssetInstalled = false
+                }
+                if let readinessCallback {
+                    await MainActor.run {
+                        readinessCallback(false)
+                    }
+                }
+                self.markStreamEnded(generation: generation, cleanly: false, startupFailed: true)
             }
         }
 
         state.withLockUnchecked { s in
             if s.generation == generation {
+                s.feederTask = feederTask
                 s.consumerTask = consumerTask
             } else {
+                feederTask.cancel()
                 consumerTask.cancel()
             }
         }
         return generation
     }
 
-    /// Converts a live microphone PCM buffer to the analyzer's preferred audio format and yields it.
-    func append(buffer: AVAudioPCMBuffer, generation: UInt64) {
-        let active: (AsyncStream<AnalyzerInput>.Continuation, AVAudioFormat, AVAudioConverter?)? =
-            state.withLockUnchecked { s in
-                guard s.generation == generation,
-                      let cont = s.inputContinuation,
-                      let targetFormat = s.targetFormat
-                else { return nil }
-                if s.audioConverter?.inputFormat != buffer.format {
-                    s.audioConverter = AVAudioConverter(from: buffer.format, to: targetFormat)
+    /// Allocation-free audio-tap handoff: copies 16 kHz mono samples into the preallocated ring.
+    func appendSamples16k(_ samples: UnsafeBufferPointer<Float>, generation: UInt64) {
+        guard !samples.isEmpty else { return }
+        let wakeup: AsyncStream<Void>.Continuation? = state.withLockUnchecked { s in
+            guard s.generation == generation, let cont = s.wakeupContinuation else { return nil }
+            let capacity = s.ringBuffer.count
+            for sample in samples {
+                s.ringBuffer[s.ringWriteIndex] = sample
+                s.ringWriteIndex = (s.ringWriteIndex + 1) % capacity
+                if s.ringCount == capacity {
+                    s.ringReadIndex = (s.ringReadIndex + 1) % capacity
+                } else {
+                    s.ringCount += 1
                 }
-                return (cont, targetFormat, s.audioConverter)
             }
-        guard let (continuation, targetFormat, converter) = active else { return }
-
-        if buffer.format == targetFormat {
-            continuation.yield(AnalyzerInput(buffer: buffer))
-            return
+            return cont
         }
-        guard let converter,
-              let converted = Self.convertBuffer(buffer, using: converter, targetFormat: targetFormat)
-        else { return }
-        continuation.yield(AnalyzerInput(buffer: converted))
+        wakeup?.yield(())
     }
 
     /// Closes the audio stream, asks `SpeechAnalyzer` to finalize, and waits up to `timeoutMs`.
+    /// Returns `nil` when startup failed so the coordinator can fall back to `SFSpeechRecognizer`.
     func finish(generation: UInt64, timeoutMs: Int = 350) async -> SpeechRecognitionOutput? {
-        let active: (SpeechAnalyzer?, AsyncStream<AnalyzerInput>.Continuation?) =
+        let active: (SpeechAnalyzer?, AsyncStream<Void>.Continuation?, Task<Void, Never>?) =
             state.withLockUnchecked { s in
-                guard s.generation == generation else { return (nil, nil) }
+                guard s.generation == generation else { return (nil, nil, nil) }
                 let analyzer = s.analyzer
-                let cont = s.inputContinuation
-                s.inputContinuation = nil
-                return (analyzer, cont)
+                let wakeup = s.wakeupContinuation
+                let feeder = s.feederTask
+                s.wakeupContinuation = nil
+                return (analyzer, wakeup, feeder)
             }
 
         active.1?.finish()
+        _ = await active.2?.value
 
         if let analyzer = active.0 {
             Task {
@@ -177,6 +264,9 @@ final class AppleSpeechAnalyzerEngine: @unchecked Sendable {
             let immediate: SpeechRecognitionOutput?? = state.withLockUnchecked { s in
                 guard s.generation == generation else { return .some(nil) }
                 if s.isFinished {
+                    if s.startupFailed {
+                        return .some(nil)
+                    }
                     let combined = Self.combinedTranscript(
                         committed: s.committedSegments,
                         volatile: s.latestVolatile
@@ -209,29 +299,50 @@ final class AppleSpeechAnalyzerEngine: @unchecked Sendable {
 
     /// Cancels analysis immediately and discards any in-flight hypotheses.
     func cancel() {
-        let active: (SpeechAnalyzer?, AsyncStream<AnalyzerInput>.Continuation?, Task<Void, Never>?, CheckedContinuation<SpeechRecognitionOutput?, Never>?) =
+        let active: (SpeechAnalyzer?, AsyncStream<Void>.Continuation?, Task<Void, Never>?, Task<Void, Never>?, CheckedContinuation<SpeechRecognitionOutput?, Never>?) =
             state.withLockUnchecked { s in
                 s.generation &+= 1
                 let analyzer = s.analyzer
-                let cont = s.inputContinuation
-                let task = s.consumerTask
+                let wakeup = s.wakeupContinuation
+                let feeder = s.feederTask
+                let consumer = s.consumerTask
                 let finish = s.finishContinuation
                 s.analyzer = nil
-                s.inputContinuation = nil
+                s.wakeupContinuation = nil
+                s.feederTask = nil
                 s.consumerTask = nil
                 s.finishContinuation = nil
+                s.ringReadIndex = 0
+                s.ringWriteIndex = 0
+                s.ringCount = 0
                 s.committedSegments = []
                 s.latestVolatile = ""
                 s.completedCleanly = false
+                s.startupFailed = false
                 s.isFinished = false
-                return (analyzer, cont, task, finish)
+                return (analyzer, wakeup, feeder, consumer, finish)
             }
 
         active.1?.finish()
         active.2?.cancel()
-        active.3?.resume(returning: nil)
+        active.3?.cancel()
+        active.4?.resume(returning: nil)
         if let analyzer = active.0 {
             Task { await analyzer.cancelAndFinishNow() }
+        }
+    }
+
+    private func drainRing(generation: UInt64, into destination: inout [Float]) -> Int {
+        state.withLockUnchecked { s in
+            guard s.generation == generation, s.ringCount > 0 else { return 0 }
+            let count = min(destination.count, s.ringCount)
+            let capacity = s.ringBuffer.count
+            for i in 0..<count {
+                destination[i] = s.ringBuffer[s.ringReadIndex]
+                s.ringReadIndex = (s.ringReadIndex + 1) % capacity
+            }
+            s.ringCount -= count
+            return count
         }
     }
 
@@ -265,14 +376,18 @@ final class AppleSpeechAnalyzerEngine: @unchecked Sendable {
         }
     }
 
-    private func markStreamEnded(generation: UInt64, cleanly: Bool) {
+    private func markStreamEnded(generation: UInt64, cleanly: Bool, startupFailed: Bool) {
         let pending: (CheckedContinuation<SpeechRecognitionOutput?, Never>, SpeechRecognitionOutput?)? =
             state.withLockUnchecked { s in
                 guard s.generation == generation else { return nil }
                 s.isFinished = true
                 s.completedCleanly = cleanly
+                s.startupFailed = startupFailed
                 guard let cont = s.finishContinuation else { return nil }
                 s.finishContinuation = nil
+                if startupFailed {
+                    return (cont, nil)
+                }
                 let combined = Self.combinedTranscript(
                     committed: s.committedSegments,
                     volatile: s.latestVolatile
@@ -297,6 +412,9 @@ final class AppleSpeechAnalyzerEngine: @unchecked Sendable {
             state.withLockUnchecked { s in
                 guard s.generation == generation, let cont = s.finishContinuation else { return nil }
                 s.finishContinuation = nil
+                if s.startupFailed {
+                    return (cont, nil)
+                }
                 let combined = Self.combinedTranscript(
                     committed: s.committedSegments,
                     volatile: s.latestVolatile
@@ -312,13 +430,34 @@ final class AppleSpeechAnalyzerEngine: @unchecked Sendable {
         }
     }
 
-    private static func convertBuffer(
-        _ input: AVAudioPCMBuffer,
-        using converter: AVAudioConverter,
-        targetFormat: AVAudioFormat
+    private static func makeTargetBuffer(
+        samples: [Float],
+        count: Int,
+        sourceFormat: AVAudioFormat,
+        targetFormat: AVAudioFormat,
+        converter: AVAudioConverter?
     ) -> AVAudioPCMBuffer? {
-        let ratio = targetFormat.sampleRate / input.format.sampleRate
-        let capacity = max(1, AVAudioFrameCount(ceil(Double(input.frameLength) * ratio)))
+        guard let srcBuffer = AVAudioPCMBuffer(
+            pcmFormat: sourceFormat,
+            frameCapacity: AVAudioFrameCount(count)
+        ),
+              let srcChannel = srcBuffer.floatChannelData
+        else { return nil }
+
+        srcBuffer.frameLength = AVAudioFrameCount(count)
+        samples.withUnsafeBufferPointer { ptr in
+            if let base = ptr.baseAddress {
+                srcChannel[0].update(from: base, count: count)
+            }
+        }
+
+        if sourceFormat == targetFormat {
+            return srcBuffer
+        }
+
+        guard let converter else { return nil }
+        let ratio = targetFormat.sampleRate / sourceFormat.sampleRate
+        let capacity = max(1, AVAudioFrameCount(ceil(Double(count) * ratio)))
         guard let outBuffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: capacity) else {
             return nil
         }
@@ -328,7 +467,7 @@ final class AppleSpeechAnalyzerEngine: @unchecked Sendable {
             let buffer: AVAudioPCMBuffer
             init(_ buffer: AVAudioPCMBuffer) { self.buffer = buffer }
         }
-        let box = InputBox(input)
+        let box = InputBox(srcBuffer)
         var error: NSError?
         let status = converter.convert(to: outBuffer, error: &error) { _, outStatus in
             if box.consumed {

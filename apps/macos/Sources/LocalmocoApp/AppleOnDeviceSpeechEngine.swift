@@ -108,6 +108,43 @@ final class AppleOnDeviceSpeechEngine: @unchecked Sendable {
         activeRequest?.append(buffer)
     }
 
+    /// Fallback path: transcribes already-captured 16 kHz mono samples via `SFSpeechRecognizer`
+    /// if the modern macOS 26 `SpeechAnalyzer` fails asynchronously during startup.
+    func transcribeBuffered(
+        samples16k: [Float],
+        languageMode: LanguageModeOption,
+        timeoutMs: Int = 800
+    ) async -> SpeechRecognitionOutput? {
+        guard !samples16k.isEmpty,
+              let format = AVAudioFormat(
+                  commonFormat: .pcmFormatFloat32,
+                  sampleRate: 16_000,
+                  channels: 1,
+                  interleaved: false
+              ),
+              let buffer = AVAudioPCMBuffer(
+                  pcmFormat: format,
+                  frameCapacity: AVAudioFrameCount(samples16k.count)
+              ),
+              let channelData = buffer.floatChannelData
+        else {
+            return nil
+        }
+
+        buffer.frameLength = AVAudioFrameCount(samples16k.count)
+        samples16k.withUnsafeBufferPointer { src in
+            if let base = src.baseAddress {
+                channelData[0].update(from: base, count: samples16k.count)
+            }
+        }
+
+        guard let gen = try? start(languageMode: languageMode) else {
+            return nil
+        }
+        append(buffer: buffer, generation: gen)
+        return await finish(generation: gen, timeoutMs: timeoutMs)
+    }
+
     /// Ends audio input and waits up to `timeoutMs` for the final transcript,
     /// falling back gracefully to the latest streaming partial hypothesis.
     func finish(generation: UInt64, timeoutMs: Int = 350) async -> SpeechRecognitionOutput? {

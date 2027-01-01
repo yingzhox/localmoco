@@ -107,8 +107,6 @@ pub struct ModelDescriptor {
     pub sha256: Option<&'static str>,
 }
 
-const APPLE_SPEECH_LANGS: &[&str] = &["en", "zh", "ja", "ko", "es", "fr", "de", "it", "pt", "yue"];
-
 const ZH_EN_LANGS: &[&str] = &["zh", "en"];
 
 const PARAKEET_EU_LANGS: &[&str] = &[
@@ -127,9 +125,7 @@ const BUILTIN_MODELS: &[ModelDescriptor] = &[
         display_name: "Apple SpeechAnalyzer (macOS 26+)",
         kind: ModelKind::Asr,
         runtime: ModelRuntime::AppleSpeech,
-        language_capability: LanguageCapability::Multilingual {
-            languages: APPLE_SPEECH_LANGS,
-        },
+        language_capability: LanguageCapability::EnglishOnly,
         supports_streaming: true,
         param_count_millions: 0,
         download_size_mb: 0,
@@ -169,7 +165,7 @@ const BUILTIN_MODELS: &[ModelDescriptor] = &[
         sha256: None,
     },
     ModelDescriptor {
-        id: "moonshine-v2-en-onnx",
+        id: "moonshine-streaming-small-en",
         display_name: "Moonshine Streaming Small (Merged INT8)",
         kind: ModelKind::Asr,
         runtime: ModelRuntime::OnnxOrt,
@@ -179,6 +175,20 @@ const BUILTIN_MODELS: &[ModelDescriptor] = &[
         download_size_mb: 170,
         active_ram_mb: 380,
         typical_latency_ms: 105,
+        license: "MIT",
+        sha256: None,
+    },
+    ModelDescriptor {
+        id: "moonshine-v2-en-onnx",
+        display_name: "Moonshine v2 Medium (ONNX)",
+        kind: ModelKind::Asr,
+        runtime: ModelRuntime::OnnxOrt,
+        language_capability: LanguageCapability::EnglishOnly,
+        supports_streaming: true,
+        param_count_millions: 245,
+        download_size_mb: 245,
+        active_ram_mb: 480,
+        typical_latency_ms: 115,
         license: "MIT",
         sha256: None,
     },
@@ -808,10 +818,15 @@ mod tests {
         assert_eq!(moonshine_tiny.param_count_millions, 34);
         assert_eq!(moonshine_tiny.license, "MIT");
 
+        let moonshine_small =
+            find_model("moonshine-streaming-small-en").expect("moonshine small exists");
+        let moonshine_medium = find_model("moonshine-v2-en-onnx").expect("moonshine medium exists");
+        assert_eq!(moonshine_small.param_count_millions, 123);
+        assert_eq!(moonshine_medium.param_count_millions, 245);
+
         let apple = find_model("apple-speech-analyzer").expect("apple speech analyzer exists");
         assert_eq!(apple.download_size_mb, 0);
-        assert!(apple.language_capability.supports_language("zh"));
-        assert!(apple.language_capability.supports_language("ja"));
+        assert_eq!(apple.language_capability, LanguageCapability::EnglishOnly);
 
         let qwen06 = find_model("qwen3-0.6b-q4").expect("qwen3-0.6b exists");
         let lfm700 = find_model("lfm2-700m-q4").expect("lfm2-700m exists");

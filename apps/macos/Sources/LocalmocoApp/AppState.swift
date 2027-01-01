@@ -111,6 +111,7 @@ final class LocalmocoAppState {
     var hudState: DictationHUDState = .idle
     var isHUDVisible: Bool = false
     var isHotkeyActive: Bool = false
+    var speechAnalyzerAvailable: Bool = false
     var liveAmplitude: Double = 0.0
 
     // General
@@ -139,7 +140,7 @@ final class LocalmocoAppState {
         ModelOption(
             id: "apple-speech-analyzer",
             name: "Apple SpeechAnalyzer (macOS 26+)",
-            languageTag: .multilingual,
+            languageTag: .englishOnly,
             paramLabel: "OS",
             sizeLabel: "0 MB",
             ramLabel: "~0 MB app RAM",
@@ -170,7 +171,7 @@ final class LocalmocoAppState {
             licenseLabel: "MIT"
         ),
         ModelOption(
-            id: "moonshine-v2-en-onnx",
+            id: "moonshine-streaming-small-en",
             name: "Moonshine Streaming Small",
             languageTag: .englishOnly,
             paramLabel: "123M",
@@ -178,6 +179,17 @@ final class LocalmocoAppState {
             ramLabel: "~380 MB RAM",
             runtimeLabel: "ONNX INT8",
             latencyLabel: "~105 ms tail",
+            licenseLabel: "MIT"
+        ),
+        ModelOption(
+            id: "moonshine-v2-en-onnx",
+            name: "Moonshine v2 Medium",
+            languageTag: .englishOnly,
+            paramLabel: "245M",
+            sizeLabel: "245 MB",
+            ramLabel: "~480 MB RAM",
+            runtimeLabel: "ONNX INT8",
+            latencyLabel: "~115 ms tail",
             licenseLabel: "MIT"
         ),
         ModelOption(

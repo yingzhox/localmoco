@@ -85,6 +85,9 @@ final class DictationCoordinator {
                 else { return }
                 self.updateHUDPartial(partialText, context: context)
             }
+            modern.onReadinessChanged = { [weak self] ready in
+                self?.appState.speechAnalyzerAvailable = ready
+            }
             modern.prepareIfAvailable()
         }
         #endif
@@ -164,14 +167,16 @@ final class DictationCoordinator {
 
         // Start on-device streaming ASR: prefer macOS 26+ SpeechAnalyzer when its asset is
         // installed, falling back seamlessly to SFSpeechRecognizer.
+        audioCapture.onAudioBuffer = nil
+        audioCapture.onSamples16k = nil
         if customBackend == nil {
             if let modernGen = startModernSpeechIfReady(languageMode: languageMode) {
                 activeSpeechGeneration = modernGen
                 activeSpeechUsesModernAnalyzer = true
                 #if compiler(>=6.2)
                 if #available(macOS 26.0, *), let modern = modernSpeechStorage as? AppleSpeechAnalyzerEngine {
-                    audioCapture.onAudioBuffer = { buffer in
-                        modern.append(buffer: buffer, generation: modernGen)
+                    audioCapture.onSamples16k = { samples in
+                        modern.appendSamples16k(samples, generation: modernGen)
                     }
                 }
                 #endif
@@ -182,11 +187,7 @@ final class DictationCoordinator {
                 audioCapture.onAudioBuffer = { buffer in
                     engine.append(buffer: buffer, generation: speechGen)
                 }
-            } else {
-                audioCapture.onAudioBuffer = nil
             }
-        } else {
-            audioCapture.onAudioBuffer = nil
         }
 
         do {
@@ -221,6 +222,7 @@ final class DictationCoordinator {
         elapsedTimerTask = nil
         activeCaptureGeneration = nil
         audioCapture.onAudioBuffer = nil
+        audioCapture.onSamples16k = nil
 
         let samples = audioCapture.stopAndDrainSamples()
         let context = activeContext ?? LocalAppContext(
@@ -284,12 +286,27 @@ final class DictationCoordinator {
                 if usedModernSpeech {
                     #if compiler(>=6.2)
                     if #available(macOS 26.0, *), let modern = modernStorage as? AppleSpeechAnalyzerEngine {
-                        speechOut = await modern.finish(generation: speechGen)
+                        if let modernOut = await modern.finish(generation: speechGen) {
+                            speechOut = modernOut
+                        } else {
+                            // Preserve already-captured audio by falling back to SFSpeechRecognizer
+                            // if SpeechAnalyzer failed asynchronously on startup.
+                            speechOut = await speechEngine.transcribeBuffered(
+                                samples16k: samples,
+                                languageMode: languageMode
+                            )
+                        }
                     } else {
-                        speechOut = nil
+                        speechOut = await speechEngine.transcribeBuffered(
+                            samples16k: samples,
+                            languageMode: languageMode
+                        )
                     }
                     #else
-                    speechOut = nil
+                    speechOut = await speechEngine.transcribeBuffered(
+                        samples16k: samples,
+                        languageMode: languageMode
+                    )
                     #endif
                 } else {
                     speechOut = await speechEngine.finish(generation: speechGen)
@@ -389,6 +406,7 @@ final class DictationCoordinator {
         activeSpeechGeneration = nil
         activeSpeechUsesModernAnalyzer = false
         audioCapture.onAudioBuffer = nil
+        audioCapture.onSamples16k = nil
         elapsedTimerTask?.cancel()
         elapsedTimerTask = nil
         let previousSessionTask = sessionTask

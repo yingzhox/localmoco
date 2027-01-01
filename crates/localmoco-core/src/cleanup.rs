@@ -1,8 +1,158 @@
-//! Deterministic `<1ms` fast-path cleanup and hybrid LLM routing.
+//! Deterministic `<1ms` fast-path cleanup, prefix-cacheable LLM prompt building,
+//! and hybrid LLM routing.
+
+use std::fmt::Write as _;
 
 use crate::engine::{CleanupEngine, CleanupRequest};
 use crate::error::CoreError;
 use crate::models::LanguagePreference;
+
+/// Target writing tone inferred locally from the active application.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppTone {
+    Code,
+    Casual,
+    Formal,
+    Neutral,
+}
+
+impl AppTone {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Code => "code",
+            Self::Casual => "casual",
+            Self::Formal => "formal",
+            Self::Neutral => "neutral",
+        }
+    }
+}
+
+/// Prefix-cacheable prompt pair for specialized on-device dictation cleanup models
+/// (`OpenVoice Cleanup`, `S1-mini`, `Qwen3-0.6B`, `LFM2-700M`).
+///
+/// Keeping `system` completely static (`&'static str`) allows `llama.cpp` and `mlx-swift`
+/// to reuse the prefilled system KV-cache across every dictation (`<150 ms` TTFT).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CleanupPrompt {
+    pub system: &'static str,
+    pub user: String,
+}
+
+/// Static system prompt shared across all dictations for maximum prefix KV-cache reuse.
+pub const STATIC_CLEANUP_SYSTEM_PROMPT: &str = "\
+You are a dictation transcript cleaner. Return ONLY the cleaned text with no explanations or quotes.
+Rules:
+1. Remove spoken fillers (um, uh, er, like) and stutters.
+2. Resolve self-corrections (e.g. 'at 3, no wait, 4 pm' -> 'at 4 pm').
+3. Restore punctuation, casing, and numbers without changing meaning or answering questions.
+4. Preserve exact spelling of provided Vocabulary terms and keep English technical tokens untranslated during bilingual code-switching.";
+
+/// Infers a local writing tone from the foreground application's bundle ID or name.
+#[must_use]
+pub fn infer_app_tone(app_id: &str, app_name: &str) -> AppTone {
+    let id = app_id.to_ascii_lowercase();
+    let name = app_name.to_ascii_lowercase();
+
+    if id.contains("cursor")
+        || id.contains("vscode")
+        || id.contains("vscodium")
+        || id.contains("xcode")
+        || id.contains("zed")
+        || id.contains("jetbrains")
+        || id.contains("windsurf")
+        || id.contains("ghostty")
+        || id.contains("terminal")
+        || id.contains("iterm")
+        || id.contains("warp")
+        || name.contains("cursor")
+        || name.contains("xcode")
+        || name.contains("terminal")
+    {
+        return AppTone::Code;
+    }
+
+    if id.contains("slack")
+        || id.contains("discord")
+        || id.contains("mobilesms")
+        || id.contains("telegram")
+        || id.contains("whatsapp")
+        || id.contains("wechat")
+        || name.contains("slack")
+        || name.contains("messages")
+    {
+        return AppTone::Casual;
+    }
+
+    if id.contains("mail")
+        || id.contains("outlook")
+        || id.contains("superhuman")
+        || id.contains("linear")
+        || id.contains("notion")
+        || name.contains("mail")
+        || name.contains("notion")
+    {
+        return AppTone::Formal;
+    }
+
+    AppTone::Neutral
+}
+
+/// Builds a compact, prefix-cacheable prompt for a local dictation-cleanup LLM.
+#[must_use]
+pub fn build_cleanup_prompt(request: &CleanupRequest<'_>) -> CleanupPrompt {
+    let tone = infer_app_tone(&request.context.app_id, &request.context.app_name);
+    let mut user = String::with_capacity(request.raw_text.len() + 192);
+
+    let app_label = if request.context.app_name.trim().is_empty() {
+        "Unknown"
+    } else {
+        request.context.app_name.trim()
+    };
+    let _ = writeln!(user, "App: {app_label} | Tone: {}", tone.as_str());
+
+    match request.language {
+        LanguagePreference::Single(lang) => {
+            let _ = writeln!(user, "Language: {lang}");
+        }
+        LanguagePreference::AutoDetect => {
+            let _ = writeln!(user, "Language: auto-detect (preserve spoken language)");
+        }
+        LanguagePreference::CodeSwitch { primary, secondary } => {
+            let sec = secondary.join(", ");
+            let _ = writeln!(
+                user,
+                "Language: code-switch (primary={primary}, keep {sec} technical terms untranslated)"
+            );
+        }
+    }
+
+    if !request.context.vocabulary_hints.is_empty() {
+        let hints = request
+            .context
+            .vocabulary_hints
+            .iter()
+            .take(24)
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let _ = writeln!(user, "Vocabulary: {hints}");
+    }
+
+    if let Some(surrounding) = request.context.surrounding_text.as_deref() {
+        let trimmed = surrounding.trim();
+        if !trimmed.is_empty() {
+            let _ = writeln!(user, "Surrounding: {trimmed}");
+        }
+    }
+
+    let _ = write!(user, "Transcript: {}", request.raw_text.trim());
+
+    CleanupPrompt {
+        system: STATIC_CLEANUP_SYSTEM_PROMPT,
+        user,
+    }
+}
 
 /// Fast, deterministic local cleanup (`<1ms`) that normalizes whitespace, strips
 /// standalone spoken filler words (`uh`, `um`, `er`, `erm`), and applies exact or
@@ -557,6 +707,61 @@ mod tests {
                 .clean(&req)
                 .expect("punct overlap & commas"),
             "local A.I. and A.I., (.NET), Objective-C++ and Objective-C++, uni,ffi dicta,tion session"
+        );
+    }
+
+    #[test]
+    fn cleanup_prompt_uses_static_system_prefix_and_encodes_tone_vocab_and_codeswitch() {
+        assert_eq!(
+            infer_app_tone("com.todesktop.cursor", "Cursor"),
+            AppTone::Code
+        );
+        assert_eq!(
+            infer_app_tone("com.tinyspeck.slackmacgap", "Slack"),
+            AppTone::Casual
+        );
+        assert_eq!(infer_app_tone("com.apple.mail", "Mail"), AppTone::Formal);
+        assert_eq!(
+            infer_app_tone("com.example.other", "Other"),
+            AppTone::Neutral
+        );
+
+        let ctx = ActiveAppContext {
+            app_id: "com.todesktop.cursor".to_string(),
+            app_name: "Cursor".to_string(),
+            surrounding_text: Some("fn handle_audio() {".to_string()),
+            vocabulary_hints: vec!["DictationSession".to_string(), "localmoco-core".to_string()],
+        };
+        let lang = LanguagePreference::CodeSwitch {
+            primary: "zh".to_string(),
+            secondary: vec!["en".to_string()],
+        };
+        let req = CleanupRequest {
+            raw_text: "请帮我重构 dictation session",
+            confidence: 0.91,
+            context: &ctx,
+            language: &lang,
+            route: CleanupRoute::Local,
+        };
+
+        let prompt = build_cleanup_prompt(&req);
+        assert_eq!(prompt.system, STATIC_CLEANUP_SYSTEM_PROMPT);
+        assert!(prompt.user.contains("App: Cursor | Tone: code"));
+        assert!(
+            prompt
+                .user
+                .contains("code-switch (primary=zh, keep en technical terms untranslated)")
+        );
+        assert!(
+            prompt
+                .user
+                .contains("Vocabulary: DictationSession, localmoco-core")
+        );
+        assert!(prompt.user.contains("Surrounding: fn handle_audio() {"));
+        assert!(
+            prompt
+                .user
+                .ends_with("Transcript: 请帮我重构 dictation session")
         );
     }
 }

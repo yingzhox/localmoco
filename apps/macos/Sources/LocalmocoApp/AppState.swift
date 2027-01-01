@@ -133,7 +133,7 @@ final class LocalmocoAppState {
 
     // Models (mirrors `BUILTIN_MODELS` in `crates/localmoco-core/src/models.rs`)
     var selectedAsrModelID: String = "apple-speech-analyzer"
-    var selectedCleanupModelID: String = "qwen3-0.6b-q4"
+    var selectedCleanupModelID: String = "openvoice-cleanup-0.6b"
     var keepCleanupWarm: Bool = true
 
     let asrModels: [ModelOption] = [
@@ -239,6 +239,28 @@ final class LocalmocoAppState {
     ]
 
     let cleanupModels: [ModelOption] = [
+        ModelOption(
+            id: "openvoice-cleanup-0.6b",
+            name: "OpenVoice Cleanup (Qwen3 0.6B)",
+            languageTag: .codeSwitching,
+            paramLabel: "600M",
+            sizeLabel: "450 MB",
+            ramLabel: "~480 MB RAM",
+            runtimeLabel: "Dictation LLM",
+            latencyLabel: "~150 ms",
+            licenseLabel: "Apache-2.0"
+        ),
+        ModelOption(
+            id: "s1-mini-q4",
+            name: "S1-mini by Superwhisper",
+            languageTag: .codeSwitching,
+            paramLabel: "600M",
+            sizeLabel: "462 MB",
+            ramLabel: "~480 MB RAM",
+            runtimeLabel: "Dictation LLM",
+            latencyLabel: "~145 ms",
+            licenseLabel: "S1-mini / Apache-2.0"
+        ),
         ModelOption(
             id: "qwen3-0.6b-q4",
             name: "Qwen 3 0.6B (Q4)",

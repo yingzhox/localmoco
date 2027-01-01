@@ -39,6 +39,14 @@ impl Default for PrivacyPolicy {
 }
 
 impl PrivacyPolicy {
+    /// Returns `true` when `app_id` matches any entry in `blocked_app_ids` (case-insensitive).
+    #[must_use]
+    pub fn is_app_blocked(&self, app_id: &str) -> bool {
+        self.blocked_app_ids
+            .iter()
+            .any(|blocked| blocked.eq_ignore_ascii_case(app_id))
+    }
+
     /// Returns `true` only when cloud escalation is opted in, confidence is below
     /// threshold, and the active app is not blocked.
     #[must_use]
@@ -46,11 +54,7 @@ impl PrivacyPolicy {
         if !self.allow_cloud_boost {
             return false;
         }
-        if self
-            .blocked_app_ids
-            .iter()
-            .any(|blocked| blocked.eq_ignore_ascii_case(app_id))
-        {
+        if self.is_app_blocked(app_id) {
             return false;
         }
         confidence < self.cloud_escalation_threshold

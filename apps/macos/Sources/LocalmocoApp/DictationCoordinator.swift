@@ -9,36 +9,22 @@ struct DictationResult: Sendable {
     let shouldInject: Bool
 }
 
-/// Pluggable transcription + cleanup backend boundary.
-/// TODO(M2c): Evolve to streaming (`pushAudio` + `finish`) backed by UniFFI (`localmoco-ffi`)
-/// / `FluidAudio` + `mlx-swift`.
+/// Optional override backend protocol (used by future macOS-native `FluidAudio` / `mlx-swift`
+/// fast paths or tests). By default, `DictationCoordinator` executes directly in `LocalmocoCoreSession`.
 protocol DictationBackend: Sendable {
     func transcribeAndClean(samples16k: [Float], context: LocalAppContext) async -> DictationResult?
 }
 
-/// Dry-run placeholder backend used until UniFFI / local ASR weights are linked in M2c.
-/// Records captured duration in local history without pasting placeholder text into user apps.
-struct PlaceholderDictationBackend: DictationBackend {
-    func transcribeAndClean(samples16k: [Float], context: LocalAppContext) async -> DictationResult? {
-        guard !samples16k.isEmpty else { return nil }
-        let durationMs = (samples16k.count * 1_000) / 16_000
-        let msg = "Captured \(durationMs) ms for \(context.appName) (ASR backend pending M2c)"
-        return DictationResult(rawText: msg, cleanedText: msg, shouldInject: false)
-    }
-}
-
 /// Coordinates macOS OS integration (`GlobalHotkeyMonitor`, `AudioCaptureService`,
-/// `ActiveAppContextReader`, and `FloatingPillPanel`).
-///
-/// TODO(M2c): Delegate session state transitions (`Idle -> Recording -> Finalizing -> Idle`)
-/// directly to `DictationSession` via `localmoco-ffi`.
+/// `ActiveAppContextReader`, and `FloatingPillPanel`) with the Rust core via `LocalmocoCoreSession`.
 @MainActor
 final class DictationCoordinator {
     let appState: LocalmocoAppState
     let permissions: PermissionsManager
+    private let coreSession = LocalmocoCoreSession()
     private let hotkeyMonitor = GlobalHotkeyMonitor()
     private let audioCapture = AudioCaptureService()
-    private let backend: any DictationBackend
+    private let customBackend: (any DictationBackend)?
 
     private var hudPanel: FloatingPillPanel?
     private var activeContext: LocalAppContext?
@@ -46,16 +32,16 @@ final class DictationCoordinator {
     private var activeCaptureGeneration: UInt64?
     private var activeSessionID: UInt64 = 0
     private var elapsedTimerTask: Task<Void, Never>?
-    private var finishTask: Task<Void, Never>?
+    private var sessionTask: Task<Void, Never>?
 
     init(
         appState: LocalmocoAppState,
         permissions: PermissionsManager,
-        backend: any DictationBackend = PlaceholderDictationBackend()
+        backend: (any DictationBackend)? = nil
     ) {
         self.appState = appState
         self.permissions = permissions
-        self.backend = backend
+        self.customBackend = backend
 
         permissions.onDidBecomeActive = { [weak self] in
             _ = self?.startHotkeyMonitoring()
@@ -110,13 +96,15 @@ final class DictationCoordinator {
     // MARK: - Live Push-to-Talk Lifecycle
 
     private func beginDictation() {
-        finishTask?.cancel()
-        finishTask = nil
+        sessionTask?.cancel()
+        sessionTask = nil
         activeSessionID &+= 1
+        let currentSessionID = activeSessionID
 
         let context = ActiveAppContextReader.captureSnapshot(
             includeSurroundingText: appState.surroundingCaretContext
         )
+        let languageMode = appState.languageMode
         activeContext = context
         sessionStartDate = Date()
 
@@ -136,6 +124,20 @@ final class DictationCoordinator {
             return
         }
 
+        if customBackend == nil {
+            let coreSession = self.coreSession
+            sessionTask = Task { [weak self] in
+                await coreSession.cancel()
+                let started = await coreSession.start(context: context, languageMode: languageMode)
+                guard !started else { return }
+                await MainActor.run {
+                    guard let self, self.activeSessionID == currentSessionID else { return }
+                    self.hotkeyMonitor.resetSessionState()
+                    self.cancelDictation()
+                }
+            }
+        }
+
         if !isBlocked {
             startElapsedTicker(appName: context.appName)
         }
@@ -151,7 +153,15 @@ final class DictationCoordinator {
         activeContext = nil
         appState.liveAmplitude = 0.0
 
+        let previousStartTask = sessionTask
         guard !samples.isEmpty else {
+            let coreSession = self.coreSession
+            if customBackend == nil {
+                sessionTask = Task {
+                    _ = await previousStartTask?.value
+                    await coreSession.cancel()
+                }
+            }
             resetAndHideHUD()
             return
         }
@@ -161,51 +171,77 @@ final class DictationCoordinator {
         showHUD(autoDismiss: nil)
 
         let finishStarted = Date()
-        finishTask?.cancel()
-        finishTask = Task { [weak self] in
-            guard let self else { return }
-            let result = await backend.transcribeAndClean(samples16k: samples, context: context)
-            guard !Task.isCancelled, self.activeSessionID == currentSessionID else { return }
+        let coreSession = self.coreSession
+        let backendOverride = self.customBackend
 
-            let latencyMs = max(1, Int(Date().timeIntervalSince(finishStarted) * 1_000))
-            guard let result else {
-                self.resetAndHideHUD()
-                return
+        sessionTask = Task { [weak self] in
+            // Ensure `coreSession.start(...)` completed before pushing audio off `@MainActor`.
+            _ = await previousStartTask?.value
+            guard !Task.isCancelled else { return }
+
+            let result: DictationResult?
+            if let backendOverride {
+                result = await backendOverride.transcribeAndClean(samples16k: samples, context: context)
+            } else {
+                let pushed = await coreSession.pushAudio(samples)
+                if pushed, let output = await coreSession.finish(), !output.cleanedText.isEmpty {
+                    result = DictationResult(
+                        rawText: output.cleanedText,
+                        cleanedText: output.cleanedText,
+                        // Placeholder ASR inside `localmoco-ffi` stays dry-run until real ASR weights land.
+                        shouldInject: false
+                    )
+                } else {
+                    await coreSession.cancel()
+                    result = nil
+                }
             }
 
-            self.appState.recordHistory(
-                appName: context.appName,
-                latencyMs: latencyMs,
-                rawText: result.rawText,
-                cleanedText: result.cleanedText
-            )
+            await MainActor.run {
+                guard let self, !Task.isCancelled, self.activeSessionID == currentSessionID else { return }
+                let latencyMs = max(1, Int(Date().timeIntervalSince(finishStarted) * 1_000))
+                guard let result else {
+                    self.resetAndHideHUD()
+                    return
+                }
 
-            if result.shouldInject {
-                if ActiveAppContextReader.injectText(result.cleanedText) {
+                self.appState.recordHistory(
+                    appName: context.appName,
+                    latencyMs: latencyMs,
+                    rawText: result.rawText,
+                    cleanedText: result.cleanedText
+                )
+
+                if result.shouldInject, ActiveAppContextReader.injectText(result.cleanedText) {
                     self.appState.hudState = .inserted(appName: context.appName, latencyMs: latencyMs)
                 } else {
                     self.appState.hudState = .captured(appName: context.appName, latencyMs: latencyMs)
                 }
-            } else {
-                self.appState.hudState = .captured(appName: context.appName, latencyMs: latencyMs)
+                self.showHUD(autoDismiss: 1.1)
             }
-            self.showHUD(autoDismiss: 1.1)
         }
     }
 
     private func cancelDictation() {
-        guard activeCaptureGeneration != nil || finishTask != nil || appState.hudState != .idle else {
+        guard activeCaptureGeneration != nil || sessionTask != nil || appState.hudState != .idle else {
             return
         }
         activeSessionID &+= 1
         activeCaptureGeneration = nil
         elapsedTimerTask?.cancel()
         elapsedTimerTask = nil
-        finishTask?.cancel()
-        finishTask = nil
+        sessionTask?.cancel()
+        sessionTask = nil
         audioCapture.stopAndDiscard()
         activeContext = nil
         resetAndHideHUD()
+
+        if customBackend == nil {
+            let coreSession = self.coreSession
+            Task {
+                await coreSession.cancel()
+            }
+        }
     }
 
     private func startElapsedTicker(appName: String) {

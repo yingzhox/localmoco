@@ -1,0 +1,85 @@
+#ifndef LOCALMOCO_FFI_H
+#define LOCALMOCO_FFI_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Opaque dictation session handle owned by Rust (`localmoco-core`). */
+typedef struct LocalmocoSessionHandle LocalmocoSessionHandle;
+
+/* Language mode wire constants. */
+#define LOCALMOCO_LANG_ENGLISH 0
+#define LOCALMOCO_LANG_AUTO_DETECT 1
+#define LOCALMOCO_LANG_CODESWITCH_ZH_EN 2
+
+/* Compatibility status wire constants. */
+#define LOCALMOCO_COMPAT_OK 0
+#define LOCALMOCO_COMPAT_LIMITED 1
+#define LOCALMOCO_COMPAT_INCOMPATIBLE 2
+
+/* Cleanup route wire constants. */
+#define LOCALMOCO_ROUTE_LOCAL 0
+#define LOCALMOCO_ROUTE_CLOUD_BOOST 1
+
+/* Static NUL-terminated crate version string (do not free). */
+const char *localmoco_core_version(void);
+
+/* Expected PCM input sample rate in Hz (16000). */
+uint32_t localmoco_default_sample_rate_hz(void);
+
+/* Frees an owned UTF-8 C string returned via an `out_*` parameter. */
+void localmoco_string_free(char *ptr);
+
+/* Returns true if `bundle_id` is on the default privacy blocklist. */
+bool localmoco_is_app_blocked(const char *bundle_id);
+
+/* Evaluates model language compatibility against `lang_mode`.
+ * Writes an owned UTF-8 reason into `*out_reason` when Limited or Incompatible (must be freed). */
+uint8_t localmoco_check_model_compatibility(
+    const char *model_id,
+    uint8_t lang_mode,
+    char **out_reason
+);
+
+/* Creates and frees an opaque Rust dictation session handle. */
+LocalmocoSessionHandle *localmoco_session_new(void);
+void localmoco_session_free(LocalmocoSessionHandle *handle);
+
+/* Transitions Idle -> Recording with active-app context and language mode. */
+bool localmoco_session_start(
+    LocalmocoSessionHandle *handle,
+    const char *app_id,
+    const char *app_name,
+    const char *surrounding_text,
+    uint8_t lang_mode
+);
+
+/* Feeds 16 kHz mono float32 PCM samples through FrameChunker -> EnergyVad -> DictationSession. */
+bool localmoco_session_push_audio(
+    LocalmocoSessionHandle *handle,
+    const float *samples,
+    size_t len
+);
+
+/* Transitions Recording -> Finalizing -> Idle and writes outputs.
+ * `*out_cleaned` is an owned UTF-8 string that must be freed with `localmoco_string_free`. */
+bool localmoco_session_finish(
+    LocalmocoSessionHandle *handle,
+    char **out_cleaned,
+    uint64_t *out_audio_ms,
+    uint8_t *out_route
+);
+
+/* Cancels any active dictation and discards buffered audio. */
+void localmoco_session_cancel(LocalmocoSessionHandle *handle);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* LOCALMOCO_FFI_H */

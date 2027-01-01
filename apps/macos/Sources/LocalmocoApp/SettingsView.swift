@@ -1,0 +1,700 @@
+import AppKit
+import SwiftUI
+
+/// Native dark-mode Settings window following the Zen-Whisper + Brushed Steel + Liquid Glass design.
+struct SettingsView: View {
+    @Bindable var appState: LocalmocoAppState
+    @State private var selectedTab: SettingsTab = .general
+    @State private var newVocabTerm: String = ""
+
+    var body: some View {
+        let palette = appState.finish.palette
+
+        HStack(spacing: 0) {
+            sidebar(palette: palette)
+                .padding(10)
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    content(for: selectedTab, palette: palette)
+                }
+                .frame(maxWidth: 520, alignment: .leading)
+                .padding(.horizontal, 28)
+                .padding(.vertical, 24)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        }
+        .frame(minWidth: 740, minHeight: 500)
+        .background(palette.canvasBackground)
+        .preferredColorScheme(.dark)
+    }
+
+    // MARK: - Inset Liquid Glass Sidebar
+
+    private func sidebar(palette: FinishPalette) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            ForEach(SettingsTab.allCases) { tab in
+                let isSelected = selectedTab == tab
+                Button {
+                    selectedTab = tab
+                } label: {
+                    Text(tab.rawValue)
+                        .font(.system(size: 13, weight: isSelected ? .medium : .regular))
+                        .foregroundStyle(isSelected ? palette.textPrimary : palette.textSecondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(
+                            isSelected ? palette.activeSidebarPill : Color.clear,
+                            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        )
+                }
+                .buttonStyle(.plain)
+            }
+
+            Spacer()
+
+            Divider()
+                .overlay(palette.hairlineBorder)
+                .padding(.vertical, 6)
+
+            VStack(alignment: .leading, spacing: 4) {
+                privacyStatusIndicator(palette: palette)
+                Text("<40 MB idle · <400 ms p50")
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(palette.textMuted)
+            }
+            .padding(.horizontal, 8)
+            .padding(.bottom, 4)
+        }
+        // Top clearance keeps the first tab cleanly below the macOS `.hiddenTitleBar` traffic lights.
+        .padding(.top, 36)
+        .padding(.horizontal, 10)
+        .padding(.bottom, 10)
+        .frame(width: 184)
+        .frame(maxHeight: .infinity)
+        .liquidGlassSidebar()
+    }
+
+    // MARK: - Tab Content
+
+    @ViewBuilder
+    private func content(for tab: SettingsTab, palette: FinishPalette) -> some View {
+        switch tab {
+        case .general:
+            generalTab(palette: palette)
+        case .audio:
+            audioTab(palette: palette)
+        case .models:
+            modelsTab(palette: palette)
+        case .context:
+            contextTab(palette: palette)
+        case .privacy:
+            privacyTab(palette: palette)
+        case .history:
+            historyTab(palette: palette)
+        }
+    }
+
+    private func generalTab(palette: FinishPalette) -> some View {
+        VStack(alignment: .leading, spacing: 18) {
+            sectionHeader(
+                "General",
+                subtitle: "Global shortcut, metallic finish, and floating dictation overlay.",
+                palette: palette
+            )
+
+            settingsGroup(palette: palette) {
+                settingRow(
+                    "Push-to-Talk Key",
+                    subtitle: "Hold to dictate, release to insert at your cursor.",
+                    palette: palette,
+                    showDivider: false
+                ) {
+                    keyCap(appState.pushToTalkLabel, palette: palette)
+                }
+                settingRow(
+                    "Hands-Free Toggle",
+                    subtitle: "Double-tap for longer dictation; press Esc to cancel.",
+                    palette: palette
+                ) {
+                    Text(appState.handsFreeLabel)
+                        .font(.system(size: 12, design: .monospaced))
+                        .foregroundStyle(palette.textSecondary)
+                }
+                settingRow(
+                    "Overlay Position",
+                    subtitle: "Floats over full-screen Spaces without stealing focus.",
+                    palette: palette
+                ) {
+                    Picker("", selection: $appState.hudPlacement) {
+                        ForEach(HUDPlacementOption.allCases) { option in
+                            Text(option.rawValue).tag(option)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 145)
+                }
+                toggleRow(
+                    "Show Live Words While Speaking",
+                    subtitle: "Turn off for a minimal ribbon-only glass capsule.",
+                    isOn: $appState.showLiveWordsInHUD,
+                    palette: palette
+                )
+            }
+
+            settingsGroup(palette: palette) {
+                settingRow(
+                    "Metallic Finish",
+                    subtitle: "Applies to the Settings canvas and Liquid Mercury Ribbon.",
+                    palette: palette,
+                    showDivider: false
+                ) {
+                    Picker("", selection: $appState.finish) {
+                        ForEach(SteelFinish.allCases) { option in
+                            Text(option.rawValue).tag(option)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 145)
+                }
+                toggleRow(
+                    "Subtle Sound Cues",
+                    subtitle: "Quiet tactile click on start and finish.",
+                    isOn: $appState.soundCuesEnabled,
+                    palette: palette
+                )
+                toggleRow(
+                    "Launch at Login",
+                    subtitle: "Runs quietly in the menu bar under 40 MB idle RAM.",
+                    isOn: $appState.launchAtLogin,
+                    palette: palette
+                )
+            }
+        }
+    }
+
+    private func audioTab(palette: FinishPalette) -> some View {
+        VStack(alignment: .leading, spacing: 18) {
+            sectionHeader(
+                "Voice & Audio",
+                subtitle: "Captured locally at 16 kHz mono PCM and discarded immediately after dictation.",
+                palette: palette
+            )
+
+            HStack(spacing: 16) {
+                Text("Live Input")
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(palette.textSecondary)
+                Spacer()
+                LiquidMercuryRibbonView(
+                    palette: palette,
+                    amplitude: appState.liveAmplitude,
+                    isActive: appState.liveAmplitude > 0.01
+                )
+                .frame(width: 180, height: 26)
+                Spacer()
+                Text("16 kHz")
+                    .font(.system(size: 11.5, design: .monospaced))
+                    .foregroundStyle(palette.textMuted)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            .settingsCard(palette: palette)
+
+            settingsGroup(palette: palette) {
+                settingRow(
+                    "Microphone",
+                    subtitle: "CoreAudio input device.",
+                    palette: palette,
+                    showDivider: false
+                ) {
+                    Picker("", selection: $appState.selectedMicrophone) {
+                        ForEach(appState.availableMicrophones, id: \.self) { mic in
+                            Text(mic).tag(mic)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 195)
+                }
+                settingRow(
+                    "Language Mode",
+                    subtitle: "Controls ASR compatibility and code-switching preservation.",
+                    palette: palette
+                ) {
+                    Picker("", selection: $appState.languageMode) {
+                        ForEach(LanguageModeOption.allCases) { mode in
+                            Text(mode.rawValue).tag(mode)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 195)
+                }
+            }
+
+            DisclosureGroup(isExpanded: $appState.showAdvancedAudio) {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text("VAD Sensitivity")
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(palette.textSecondary)
+                        Spacer()
+                        Text("\(Int(appState.vadSensitivity * 100))%")
+                            .font(.system(size: 12, design: .monospaced))
+                            .foregroundStyle(palette.textPrimary)
+                    }
+                    Slider(value: $appState.vadSensitivity, in: 0.1...0.95)
+                    Text("Higher sensitivity detects quieter speech; lower rejects keyboard and fan noise.")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(palette.textMuted)
+                }
+                .padding(.top, 8)
+            } label: {
+                Text("Advanced audio settings (VAD)")
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(palette.textMuted)
+            }
+        }
+    }
+
+    private func modelsTab(palette: FinishPalette) -> some View {
+        VStack(alignment: .leading, spacing: 18) {
+            HStack(alignment: .top) {
+                sectionHeader(
+                    "Models",
+                    subtitle: "Downloaded on demand and SHA-256 verified locally.",
+                    palette: palette
+                )
+                Spacer()
+                Text(appState.languageMode.rawValue)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(palette.textSecondary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .settingsCard(palette: palette)
+            }
+
+            modelList(
+                title: "Speech Recognition",
+                models: appState.asrModels,
+                selectedID: $appState.selectedAsrModelID,
+                palette: palette
+            )
+
+            modelList(
+                title: "Local Cleanup",
+                models: appState.cleanupModels,
+                selectedID: $appState.selectedCleanupModelID,
+                palette: palette
+            )
+
+            settingsGroup(palette: palette) {
+                toggleRow(
+                    "Keep Cleanup Model Warm",
+                    subtitle: "Auto-unloads after 15 minutes idle to stay under 40 MB RAM.",
+                    isOn: $appState.keepCleanupWarm,
+                    palette: palette,
+                    showDivider: false
+                )
+            }
+        }
+    }
+
+    private func modelList(
+        title: String,
+        models: [ModelOption],
+        selectedID: Binding<String>,
+        palette: FinishPalette
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(palette.textSecondary)
+
+            VStack(spacing: 0) {
+                ForEach(Array(models.enumerated()), id: \.element.id) { index, model in
+                    let isSelected = selectedID.wrappedValue == model.id
+                    let verdict = model.compatibility(with: appState.languageMode)
+
+                    if index > 0 {
+                        Divider().overlay(palette.hairlineBorder)
+                    }
+
+                    Button {
+                        selectedID.wrappedValue = model.id
+                    } label: {
+                        HStack(spacing: 12) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(spacing: 8) {
+                                    Text(model.name)
+                                        .font(.system(size: 13, weight: .medium))
+                                        .foregroundStyle(palette.textPrimary)
+                                    Text(model.languageTag.rawValue)
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(badgeColor(for: verdict, palette: palette))
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                }
+                                Text(model.summaryLine)
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(palette.textMuted)
+                                if case let .limited(reason) = verdict {
+                                    Text("Limited: \(reason)")
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(palette.statusWarning)
+                                } else if case let .incompatible(reason) = verdict {
+                                    Text("Incompatible: \(reason)")
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(palette.statusError)
+                                }
+                            }
+                            Spacer()
+                            radioIndicator(selected: isSelected, palette: palette)
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .background(isSelected ? palette.activeSidebarPill : Color.clear)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .opacity(verdict == .compatible ? 1.0 : 0.65)
+                }
+            }
+            .settingsCard(palette: palette)
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        }
+    }
+
+    private func contextTab(palette: FinishPalette) -> some View {
+        VStack(alignment: .leading, spacing: 18) {
+            sectionHeader(
+                "Context & Style",
+                subtitle: "Strictly local window context adapts tone and technical spelling.",
+                palette: palette
+            )
+
+            settingsGroup(palette: palette) {
+                toggleRow(
+                    "Adaptive App Tone",
+                    subtitle: "Casual in Slack, structured in Mail, code-aware in Cursor.",
+                    isOn: $appState.adaptiveAppTone,
+                    palette: palette,
+                    showDivider: false
+                )
+                toggleRow(
+                    "Surrounding Caret Text",
+                    subtitle: "Reads nearby local text via Accessibility for spacing and casing.",
+                    isOn: $appState.surroundingCaretContext,
+                    palette: palette
+                )
+                toggleRow(
+                    "IDE File & Symbol Hints",
+                    subtitle: "Uses active filename and local identifiers when coding.",
+                    isOn: $appState.ideSymbolHints,
+                    palette: palette
+                )
+            }
+
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Custom Vocabulary")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(palette.textPrimary)
+
+                HStack(spacing: 8) {
+                    TextField("Add term (e.g. Localmoco, UniFFI)", text: $newVocabTerm)
+                        .textFieldStyle(.roundedBorder)
+                        .onSubmit(submitVocabularyTerm)
+                    Button("Add", action: submitVocabularyTerm)
+                        .disabled(newVocabTerm.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 120), spacing: 6)], alignment: .leading, spacing: 6) {
+                    ForEach(appState.customVocabulary, id: \.self) { term in
+                        HStack(spacing: 5) {
+                            Text(term)
+                                .font(.system(size: 12, design: .monospaced))
+                                .foregroundStyle(palette.textSecondary)
+                                .lineLimit(1)
+                            Button {
+                                appState.removeVocabularyTerm(term)
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 9, weight: .semibold))
+                                    .foregroundStyle(palette.textMuted)
+                            }
+                            .buttonStyle(.plain)
+                            .help("Remove \(term)")
+                        }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(Color.black.opacity(0.24), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .strokeBorder(palette.hairlineBorder, lineWidth: 1)
+                        )
+                    }
+                }
+            }
+            .padding(14)
+            .settingsCard(palette: palette)
+        }
+    }
+
+    private func privacyTab(palette: FinishPalette) -> some View {
+        VStack(alignment: .leading, spacing: 18) {
+            HStack(alignment: .top) {
+                sectionHeader(
+                    "Privacy",
+                    subtitle: "Audio and window context stay on your Mac by default.",
+                    palette: palette
+                )
+                Spacer()
+                privacyStatusIndicator(palette: palette)
+            }
+
+            VStack(spacing: 0) {
+                HStack {
+                    Text("Never-Cloud App Blocklist")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(palette.textPrimary)
+                    Spacer()
+                    Text("Always Local")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(palette.textMuted)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+
+                ForEach(appState.blockedApps) { app in
+                    Divider().overlay(palette.hairlineBorder)
+                    HStack {
+                        Text(app.name)
+                            .font(.system(size: 13))
+                            .foregroundStyle(palette.textPrimary)
+                        Text(app.id)
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .foregroundStyle(palette.textMuted)
+                        Spacer()
+                        Text("Local")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(palette.statusVerified)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 9)
+                }
+            }
+            .settingsCard(palette: palette)
+
+            DisclosureGroup(isExpanded: $appState.showCloudBoostDrawer) {
+                VStack(alignment: .leading, spacing: 12) {
+                    Toggle("Enable Confidence-Gated Cloud Boost", isOn: $appState.allowCloudBoost)
+                        .font(.system(size: 13))
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text("Escalation Threshold")
+                                .font(.system(size: 12))
+                                .foregroundStyle(palette.textSecondary)
+                            Spacer()
+                            Text(String(format: "< %.2f", appState.cloudEscalationThreshold))
+                                .font(.system(size: 12, design: .monospaced))
+                                .foregroundStyle(palette.textPrimary)
+                        }
+                        Slider(value: $appState.cloudEscalationThreshold, in: 0.50...0.95)
+                            .disabled(!appState.allowCloudBoost)
+                    }
+                    .opacity(appState.allowCloudBoost ? 1.0 : 0.45)
+                }
+                .padding(.top, 8)
+            } label: {
+                Text("Optional cloud refinement boost (Off by default)")
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(palette.textMuted)
+            }
+        }
+    }
+
+    private func historyTab(palette: FinishPalette) -> some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(alignment: .bottom) {
+                sectionHeader(
+                    "History",
+                    subtitle: "Stored locally only. Click any entry to copy.",
+                    palette: palette
+                )
+                Spacer()
+                Toggle("Show raw ASR", isOn: $appState.showRawASRInHistory)
+                    .font(.system(size: 12))
+                    .foregroundStyle(palette.textSecondary)
+            }
+
+            if appState.history.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("No dictations yet")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(palette.textPrimary)
+                    Text("Hold \(appState.pushToTalkLabel) in any app to start dictating locally.")
+                        .font(.system(size: 12))
+                        .foregroundStyle(palette.textMuted)
+                }
+                .padding(16)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .settingsCard(palette: palette)
+            } else {
+                VStack(spacing: 0) {
+                    ForEach(Array(appState.history.enumerated()), id: \.element.id) { index, item in
+                        if index > 0 {
+                            Divider().overlay(palette.hairlineBorder)
+                        }
+                        Button {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(item.cleanedText, forType: .string)
+                        } label: {
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack {
+                                    Text("\(item.appName) · \(item.timestampLabel)")
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(palette.textMuted)
+                                    Spacer()
+                                    Text("\(item.latencyMs) ms · On-Device")
+                                        .font(.system(size: 11.5, design: .monospaced))
+                                        .foregroundStyle(palette.textMuted)
+                                }
+                                if appState.showRawASRInHistory {
+                                    Text(item.rawText)
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(palette.textMuted)
+                                        .padding(.bottom, 2)
+                                }
+                                Text(item.cleanedText)
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(palette.textPrimary)
+                                    .multilineTextAlignment(.leading)
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 11)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .settingsCard(palette: palette)
+            }
+        }
+    }
+
+    // MARK: - Reusable Primitives
+
+    private func privacyStatusIndicator(palette: FinishPalette) -> some View {
+        HStack(spacing: 6) {
+            Circle()
+                .fill(appState.allowCloudBoost ? palette.statusWarning : palette.statusVerified)
+                .frame(width: 6, height: 6)
+            Text(appState.privacyStatusLabel)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(appState.allowCloudBoost ? palette.statusWarning : palette.statusVerified)
+        }
+    }
+
+    private func badgeColor(for verdict: ModelCompatibility, palette: FinishPalette) -> Color {
+        switch verdict {
+        case .compatible: palette.textSecondary
+        case .limited: palette.statusWarning
+        case .incompatible: palette.statusError
+        }
+    }
+
+    private func sectionHeader(_ title: String, subtitle: String, palette: FinishPalette) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title)
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(palette.textPrimary)
+            Text(subtitle)
+                .font(.system(size: 12))
+                .foregroundStyle(palette.textMuted)
+        }
+    }
+
+    private func settingsGroup<Content: View>(
+        palette: FinishPalette,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        VStack(spacing: 0, content: content)
+            .padding(.horizontal, 14)
+            .settingsCard(palette: palette)
+    }
+
+    private func toggleRow(
+        _ title: String,
+        subtitle: String,
+        isOn: Binding<Bool>,
+        palette: FinishPalette,
+        showDivider: Bool = true
+    ) -> some View {
+        settingRow(title, subtitle: subtitle, palette: palette, showDivider: showDivider) {
+            Toggle("", isOn: isOn)
+                .labelsHidden()
+                .toggleStyle(.switch)
+        }
+    }
+
+    private func settingRow<Control: View>(
+        _ title: String,
+        subtitle: String,
+        palette: FinishPalette,
+        showDivider: Bool = true,
+        @ViewBuilder control: () -> Control
+    ) -> some View {
+        VStack(spacing: 0) {
+            if showDivider {
+                Divider().overlay(palette.hairlineBorder)
+            }
+            HStack(spacing: 16) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(palette.textPrimary)
+                    Text(subtitle)
+                        .font(.system(size: 12))
+                        .foregroundStyle(palette.textMuted)
+                }
+                Spacer()
+                control()
+            }
+            .padding(.vertical, 11)
+        }
+    }
+
+    private func keyCap(_ label: String, palette: FinishPalette) -> some View {
+        Text(label)
+            .font(.system(size: 12, weight: .medium, design: .monospaced))
+            .foregroundStyle(palette.textPrimary)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4)
+            .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .strokeBorder(palette.strongBorder, lineWidth: 1)
+            )
+    }
+
+    private func radioIndicator(selected: Bool, palette: FinishPalette) -> some View {
+        ZStack {
+            Circle()
+                .strokeBorder(selected ? palette.accentFill : palette.strongBorder, lineWidth: 1.25)
+                .frame(width: 16, height: 16)
+            if selected {
+                Circle()
+                    .fill(palette.accentFill)
+                    .frame(width: 8, height: 8)
+            }
+        }
+    }
+
+    private func submitVocabularyTerm() {
+        if appState.addVocabularyTerm(newVocabTerm) {
+            newVocabTerm = ""
+        }
+    }
+}

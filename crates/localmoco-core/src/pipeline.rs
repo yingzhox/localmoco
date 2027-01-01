@@ -42,6 +42,7 @@ pub struct DictationSession<T, C> {
     format: AudioFormat,
     privacy: PrivacyPolicy,
     language: LanguagePreference,
+    active_language: LanguagePreference,
     state: SessionState,
     active_context: ActiveAppContext,
     recorded_ms: u64,
@@ -54,12 +55,14 @@ where
 {
     #[must_use]
     pub fn new(asr: T, cleanup: C, privacy: PrivacyPolicy) -> Self {
+        let default_language = LanguagePreference::default();
         Self {
             asr,
             cleanup,
             format: AudioFormat::asr_default(),
             privacy,
-            language: LanguagePreference::default(),
+            language: default_language.clone(),
+            active_language: default_language,
             state: SessionState::Idle,
             active_context: ActiveAppContext::default(),
             recorded_ms: 0,
@@ -69,7 +72,8 @@ where
     /// Configures the active language preference (e.g., single language, auto-detect, or code-switching).
     #[must_use]
     pub fn with_language(mut self, language: LanguagePreference) -> Self {
-        self.language = language;
+        self.language = language.clone();
+        self.active_language = language;
         self
     }
 
@@ -103,6 +107,7 @@ where
         }
         self.asr.reset();
         self.active_context = context;
+        self.active_language = self.language.clone();
         self.recorded_ms = 0;
         self.state = SessionState::Recording;
         Ok(())
@@ -158,7 +163,7 @@ where
             raw_text: &raw_chunk.text,
             confidence: raw_chunk.confidence,
             context: &self.active_context,
-            language: &self.language,
+            language: &self.active_language,
             route,
         };
 
@@ -363,5 +368,46 @@ mod tests {
             .expect("start succeeds");
         let output = session.finish().expect("finish succeeds");
         assert_eq!(output.cleaned_text, "[zh+en] 请帮我重构 DictationSession");
+    }
+
+    #[test]
+    fn set_language_during_recording_applies_only_to_next_dictation() {
+        #[derive(Debug)]
+        struct LangEchoCleanup;
+
+        impl CleanupEngine for LangEchoCleanup {
+            fn clean(&self, request: &CleanupRequest<'_>) -> Result<String, CoreError> {
+                match request.language {
+                    LanguagePreference::Single(lang) => {
+                        Ok(format!("[{lang}] {}", request.raw_text.trim()))
+                    }
+                    _ => Ok(request.raw_text.trim().to_string()),
+                }
+            }
+        }
+
+        let asr = StubAsr {
+            frames_seen: 0,
+            final_text: "hello".to_string(),
+            confidence: 0.95,
+        };
+        let mut session = DictationSession::new(asr, LangEchoCleanup, PrivacyPolicy::default())
+            .with_language(LanguagePreference::Single("en".to_string()));
+
+        session
+            .start(ActiveAppContext::default())
+            .expect("first start succeeds");
+        // Changing language mid-recording must not alter the in-flight dictation.
+        session.set_language(LanguagePreference::Single("zh".to_string()));
+
+        let first = session.finish().expect("first finish succeeds");
+        assert_eq!(first.cleaned_text, "[en] hello");
+
+        // The next dictation picks up the updated language preference.
+        session
+            .start(ActiveAppContext::default())
+            .expect("second start succeeds");
+        let second = session.finish().expect("second finish succeeds");
+        assert_eq!(second.cleaned_text, "[zh] hello");
     }
 }

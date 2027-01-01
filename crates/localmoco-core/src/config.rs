@@ -128,7 +128,7 @@ mod tests {
     #[test]
     fn default_config_is_valid_and_private_by_default() {
         let config = AppConfig::default();
-        assert!(config.validate().is_empty());
+        assert_eq!(config.validate(), Vec::new());
         assert!(!config.privacy.allow_cloud_boost);
         assert_eq!(config.idle_unload_secs, 900);
     }

@@ -577,9 +577,35 @@ struct SettingsView: View {
                     palette: palette
                 )
                 Spacer()
-                Toggle("Show raw ASR", isOn: $appState.showRawASRInHistory)
-                    .font(.system(size: 12))
-                    .foregroundStyle(palette.textSecondary)
+                HStack(spacing: 12) {
+                    Toggle("Show raw ASR", isOn: $appState.showRawASRInHistory)
+                        .font(.system(size: 12))
+                        .foregroundStyle(palette.textSecondary)
+                    if !appState.history.isEmpty {
+                        Button("Clear") {
+                            _ = appState.clearHistory()
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 12))
+                        .foregroundStyle(palette.textMuted)
+                    }
+                }
+            }
+
+            if let errorMessage = appState.historyErrorMessage {
+                HStack(spacing: 10) {
+                    Text(errorMessage)
+                        .font(.system(size: 12))
+                        .foregroundStyle(palette.statusError)
+                    Spacer()
+                    Button("Retry") {
+                        _ = appState.clearHistory()
+                    }
+                    .controlSize(.small)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .settingsCard(palette: palette)
             }
 
             if appState.history.isEmpty {

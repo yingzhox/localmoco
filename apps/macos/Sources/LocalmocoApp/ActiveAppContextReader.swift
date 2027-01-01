@@ -6,6 +6,7 @@ struct LocalAppContext: @unchecked Sendable {
     let processID: pid_t
     let appID: String
     let appName: String
+    let windowTitle: String?
     let surroundingText: String?
     /// Original focused `AXUIElement` captured at session start so injection can verify
     /// focus has not moved to another app or input field before inserting text.
@@ -20,12 +21,16 @@ struct LocalAppContext: @unchecked Sendable {
 enum ActiveAppContextReader {
     private static let maxSurroundingChars = 200
 
-    static func captureSnapshot(includeSurroundingText: Bool) -> LocalAppContext {
+    static func captureSnapshot(
+        includeSurroundingText: Bool,
+        includeWindowTitle: Bool = true
+    ) -> LocalAppContext {
         guard let frontApp = NSWorkspace.shared.frontmostApplication else {
             return LocalAppContext(
                 processID: 0,
                 appID: "",
                 appName: "Unknown",
+                windowTitle: nil,
                 surroundingText: nil,
                 focusedElement: nil
             )
@@ -34,13 +39,17 @@ enum ActiveAppContextReader {
         let pid = frontApp.processIdentifier
         let appID = frontApp.bundleIdentifier ?? ""
         let appName = frontApp.localizedName ?? "Unknown"
-        let focused = AXIsProcessTrusted() ? focusedUIElement(forPID: pid) : nil
+        let isTrusted = AXIsProcessTrusted()
+        let focused = isTrusted ? focusedUIElement(forPID: pid) : nil
+        let shouldReadWindowTitle = isTrusted && includeWindowTitle && isSupportedCodeEditor(bundleID: appID)
+        let windowTitle = shouldReadWindowTitle ? focusedWindowTitle(forPID: pid) : nil
         let surrounding = includeSurroundingText ? readFocusedTextSnippet(focused: focused) : nil
 
         return LocalAppContext(
             processID: pid,
             appID: appID,
             appName: appName,
+            windowTitle: windowTitle,
             surroundingText: surrounding,
             focusedElement: focused
         )
@@ -124,6 +133,66 @@ enum ActiveAppContextReader {
             text as CFTypeRef
         )
         return result == .success
+    }
+
+    /// Restricts window-title symbol extraction to recognized IDEs, code editors, and terminals
+    /// so prose apps (e.g. Mail, Safari, Notes) never turn ordinary titles into vocabulary hints.
+    private static func isSupportedCodeEditor(bundleID: String) -> Bool {
+        guard !bundleID.isEmpty else { return false }
+        let lower = bundleID.lowercased()
+        let exactIDs: Set<String> = [
+            "com.todesktop.230313mzl4w4u92", // Cursor
+            "com.todesktop.cursor",
+            "com.microsoft.vscode",
+            "com.microsoft.vscodeinsiders",
+            "com.vscodium",
+            "com.apple.dt.xcode",
+            "dev.zed.zed",
+            "dev.zed.zed-preview",
+            "com.exafunction.windsurf",
+            "com.google.antigravity",
+            "com.mitchellh.ghostty",
+            "com.apple.terminal",
+            "com.googlecode.iterm2",
+            "dev.warp.warp-stable",
+            "org.alacritty",
+            "net.kovidgoyal.kitty",
+            "com.github.wez.wezterm",
+            "com.panic.nova",
+        ]
+        if exactIDs.contains(lower) {
+            return true
+        }
+        return lower.hasPrefix("com.jetbrains.") || lower.hasPrefix("com.sublimetext.")
+    }
+
+    private static func focusedWindowTitle(forPID pid: pid_t) -> String? {
+        let appElement = AXUIElementCreateApplication(pid)
+        var windowRef: CFTypeRef?
+        let status = AXUIElementCopyAttributeValue(
+            appElement,
+            kAXFocusedWindowAttribute as CFString,
+            &windowRef
+        )
+        guard status == .success,
+              let ref = windowRef,
+              CFGetTypeID(ref) == AXUIElementGetTypeID()
+        else {
+            return nil
+        }
+        let windowElement = unsafeDowncast(ref as AnyObject, to: AXUIElement.self)
+        var titleRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(
+            windowElement,
+            kAXTitleAttribute as CFString,
+            &titleRef
+        ) == .success,
+            let title = titleRef as? String
+        else {
+            return nil
+        }
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
     }
 
     private static func focusedUIElement(forPID pid: pid_t? = nil) -> AXUIElement? {

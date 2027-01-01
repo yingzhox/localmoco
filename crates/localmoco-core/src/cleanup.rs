@@ -4,23 +4,29 @@ use crate::engine::{CleanupEngine, CleanupRequest};
 use crate::error::CoreError;
 use crate::models::LanguagePreference;
 
-/// Fast, deterministic local cleanup (`<1ms`) that normalizes whitespace and strips
-/// standalone spoken filler words (`uh`, `um`, `er`, `erm`).
+/// Fast, deterministic local cleanup (`<1ms`) that normalizes whitespace, strips
+/// standalone spoken filler words (`uh`, `um`, `er`, `erm`), and applies exact or
+/// multi-word technical vocabulary casing from `context.vocabulary_hints`.
 ///
-/// Complex rewrites—self-corrections, paragraph formatting, bilingual code-switching,
-/// and IDE vocabulary casing—are delegated to a local cleanup LLM via [`HybridCleanupEngine`].
+/// Complex rewrites—self-corrections, paragraph formatting, and bilingual code-switching—
+/// are delegated to a local cleanup LLM via [`HybridCleanupEngine`].
 #[derive(Debug, Default, Clone, Copy)]
 pub struct RuleBasedCleanupEngine;
 
 impl CleanupEngine for RuleBasedCleanupEngine {
     fn clean(&self, request: &CleanupRequest<'_>) -> Result<String, CoreError> {
-        let cleaned = request
+        let tokens: Vec<&str> = request
             .raw_text
             .split_whitespace()
             .filter(|token| !is_filler_word(token))
-            .collect::<Vec<_>>()
-            .join(" ");
-        Ok(cleaned)
+            .collect();
+
+        if request.context.vocabulary_hints.is_empty() {
+            return Ok(tokens.join(" "));
+        }
+
+        let normalized = apply_vocabulary_hints(&tokens, &request.context.vocabulary_hints);
+        Ok(normalized.join(" "))
     }
 }
 
@@ -104,6 +110,227 @@ fn is_filler_word(token: &str) -> bool {
         cleaned.to_ascii_lowercase().as_str(),
         "uh" | "um" | "uhh" | "umm" | "er" | "erm"
     )
+}
+
+struct PreparedHint<'a> {
+    display: &'a str,
+    lead: &'a str,
+    core_lower: String,
+    trail: &'a str,
+    fuzzy_key: Option<String>,
+    words_lower: Vec<String>,
+    has_internal_boundary: bool,
+}
+
+/// Returns a lowercase Unicode alphanumeric key ONLY when `text` contains no unexpected
+/// punctuation (only letters, numbers, and identifier separators `-`, `_`, `.`).
+/// Any other punctuation (such as `,` or `;`) returns `None` so fuzzy matching never deletes it.
+fn fuzzy_identifier_key(text: &str) -> Option<String> {
+    let mut key = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if ch.is_alphanumeric() {
+            key.extend(ch.to_lowercase());
+        } else if !matches!(ch, '-' | '_' | '.') {
+            return None;
+        }
+    }
+    if key.is_empty() { None } else { Some(key) }
+}
+
+fn prepare_hints(hints: &[String]) -> Vec<PreparedHint<'_>> {
+    hints
+        .iter()
+        .filter_map(|hint| {
+            let trimmed = hint.trim();
+            if trimmed.chars().count() < 2 {
+                return None;
+            }
+            let (lead, core, trail) = split_token_affixes(trimmed);
+            if core.is_empty() {
+                return None;
+            }
+            let words_lower: Vec<String> =
+                trimmed.split_whitespace().map(str::to_lowercase).collect();
+            let fuzzy_key = if words_lower.len() == 1 && lead.is_empty() && trail.is_empty() {
+                fuzzy_identifier_key(core).filter(|k| k.chars().count() >= 2)
+            } else {
+                None
+            };
+            let has_internal_boundary = fuzzy_key.is_some()
+                && (core.contains(['-', '_', '.'])
+                    || (core.chars().any(|c| c.is_ascii_lowercase())
+                        && core.chars().skip(1).any(|c| c.is_ascii_uppercase())));
+            Some(PreparedHint {
+                display: trimmed,
+                lead,
+                core_lower: core.to_lowercase(),
+                trail,
+                fuzzy_key,
+                words_lower,
+                has_internal_boundary,
+            })
+        })
+        .collect()
+}
+
+fn split_token_affixes(token: &str) -> (&str, &str, &str) {
+    let start = token
+        .find(|c: char| c.is_alphanumeric())
+        .unwrap_or(token.len());
+    let end = token
+        .rfind(|c: char| c.is_alphanumeric())
+        .map_or(start, |idx| {
+            idx + token[idx..].chars().next().map_or(0, char::len_utf8)
+        });
+    if start >= end {
+        return (token, "", "");
+    }
+    (&token[..start], &token[start..end], &token[end..])
+}
+
+/// Validates that `tokens[start..start + span]` forms a clean multi-word span with no
+/// internal punctuation breaks, returning `(first_lead, last_trail, cores)` when valid.
+fn extract_clean_span<'a>(
+    tokens: &[&'a str],
+    start: usize,
+    span: usize,
+) -> Option<(&'a str, &'a str, Vec<&'a str>)> {
+    if span < 2 || start + span > tokens.len() {
+        return None;
+    }
+    let (first_lead, first_core, first_trail) = split_token_affixes(tokens[start]);
+    if first_core.is_empty() || !first_trail.is_empty() {
+        return None;
+    }
+
+    let mut cores = Vec::with_capacity(span);
+    cores.push(first_core);
+
+    let mut last_trail = "";
+    for offset in 1..span {
+        let (lead, core, trail) = split_token_affixes(tokens[start + offset]);
+        if core.is_empty() || !lead.is_empty() {
+            return None;
+        }
+        if offset + 1 < span && !trail.is_empty() {
+            return None;
+        }
+        cores.push(core);
+        last_trail = trail;
+    }
+
+    Some((first_lead, last_trail, cores))
+}
+
+fn format_with_affixes(lead: &str, replacement: &str, trail: &str) -> String {
+    let (rep_lead, _, rep_trail) = split_token_affixes(replacement);
+    let effective_lead = if !rep_lead.is_empty() && lead.ends_with(rep_lead) {
+        &lead[..lead.len() - rep_lead.len()]
+    } else {
+        lead
+    };
+    let effective_trail = if !rep_trail.is_empty() && trail.starts_with(rep_trail) {
+        &trail[rep_trail.len()..]
+    } else {
+        trail
+    };
+    format!("{effective_lead}{replacement}{effective_trail}")
+}
+
+fn apply_vocabulary_hints(tokens: &[&str], hints: &[String]) -> Vec<String> {
+    let prepared = prepare_hints(hints);
+    if prepared.is_empty() {
+        return tokens.iter().map(|t| (*t).to_string()).collect();
+    }
+
+    let max_phrase_len = prepared
+        .iter()
+        .map(|h| h.words_lower.len())
+        .max()
+        .unwrap_or(1)
+        .max(3);
+
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut i = 0;
+
+    while i < tokens.len() {
+        // 1. Try multi-word matches longest-first: exact whitespace-delimited custom phrases
+        //    (any length) and 2-3 word spoken-space identifier matches (camelCase/kebab/snake).
+        let mut matched_span = false;
+        let upper_span = max_phrase_len.min(tokens.len() - i);
+        for span in (2..=upper_span).rev() {
+            let Some((first_lead, last_trail, cores)) = extract_clean_span(tokens, i, span) else {
+                continue;
+            };
+
+            // 1a. Exact word-by-word case-insensitive match for multi-word custom phrases.
+            if let Some(hint) = prepared.iter().find(|h| {
+                h.words_lower.len() == span
+                    && h.words_lower
+                        .iter()
+                        .zip(cores.iter())
+                        .all(|(hw, core)| hw == &core.to_lowercase())
+            }) {
+                out.push(format_with_affixes(first_lead, hint.display, last_trail));
+                i += span;
+                matched_span = true;
+                break;
+            }
+
+            // 1b. Spoken-space identifier match (2-3 words) rejecting cores with non-separator punctuation.
+            if span <= 3 {
+                let combined: Option<String> =
+                    cores.iter().try_fold(String::new(), |mut acc, core| {
+                        let part = fuzzy_identifier_key(core)?;
+                        acc.push_str(&part);
+                        Some(acc)
+                    });
+                if let Some(combined) = combined
+                    && let Some(hint) = prepared.iter().find(|h| {
+                        h.has_internal_boundary && h.fuzzy_key.as_deref() == Some(combined.as_str())
+                    })
+                {
+                    out.push(format_with_affixes(first_lead, hint.display, last_trail));
+                    i += span;
+                    matched_span = true;
+                    break;
+                }
+            }
+        }
+
+        if matched_span {
+            continue;
+        }
+
+        // 2. Single-token match: exact core+affix match (handles `.NET`, `Objective-C++`, `A.I.`)
+        //    or fuzzy separator-only identifier match (never deletes commas or other punctuation).
+        let (lead, core, trail) = split_token_affixes(tokens[i]);
+        if !core.is_empty() {
+            let core_lower = core.to_lowercase();
+            let core_fuzzy = fuzzy_identifier_key(core);
+
+            if let Some(hint) = prepared.iter().find(|h| {
+                if h.words_lower.len() != 1 {
+                    return false;
+                }
+                let exact_match = h.core_lower == core_lower
+                    && (h.lead.is_empty() || lead.ends_with(h.lead))
+                    && (h.trail.is_empty() || trail.starts_with(h.trail));
+                let fuzzy_match =
+                    h.has_internal_boundary && core_fuzzy.is_some() && h.fuzzy_key == core_fuzzy;
+                exact_match || fuzzy_match
+            }) {
+                out.push(format_with_affixes(lead, hint.display, trail));
+                i += 1;
+                continue;
+            }
+        }
+
+        out.push(tokens[i].to_string());
+        i += 1;
+    }
+
+    out
 }
 
 fn contains_correction_marker(words: &[&str]) -> bool {
@@ -211,6 +438,125 @@ mod tests {
         assert_eq!(
             hybrid.clean(&trailing_marker).expect("marker"),
             "[llm] Tuesday, no wait."
+        );
+    }
+
+    #[test]
+    fn rule_engine_applies_single_and_multiword_vocabulary_hints_preserving_punctuation() {
+        let ctx = ActiveAppContext {
+            app_id: "com.todesktop.cursor".to_string(),
+            app_name: "Cursor".to_string(),
+            surrounding_text: None,
+            vocabulary_hints: vec![
+                "Localmoco".to_string(),
+                "UniFFI".to_string(),
+                "DictationSession".to_string(),
+                "localmoco-core".to_string(),
+                "CGEventTap".to_string(),
+            ],
+        };
+        let lang = LanguagePreference::default();
+        let req = CleanupRequest {
+            raw_text: "uh check (uniffi), dictation session in localmoco core via cg event tap!",
+            confidence: 0.94,
+            context: &ctx,
+            language: &lang,
+            route: CleanupRoute::Local,
+        };
+        assert_eq!(
+            RuleBasedCleanupEngine.clean(&req).expect("vocab cleanup"),
+            "check (UniFFI), DictationSession in localmoco-core via CGEventTap!"
+        );
+    }
+
+    #[test]
+    fn rule_engine_does_not_merge_vocabulary_across_punctuation_boundaries() {
+        let ctx = ActiveAppContext {
+            vocabulary_hints: vec!["Localmoco".to_string(), "localmoco-core".to_string()],
+            ..ActiveAppContext::default()
+        };
+        let lang = LanguagePreference::default();
+        let req = CleanupRequest {
+            raw_text: "localmoco, core is fast.",
+            confidence: 0.95,
+            context: &ctx,
+            language: &lang,
+            route: CleanupRoute::Local,
+        };
+        assert_eq!(
+            RuleBasedCleanupEngine.clean(&req).expect("punct boundary"),
+            "Localmoco, core is fast."
+        );
+    }
+
+    #[test]
+    fn rule_engine_preserves_non_ascii_text_during_vocabulary_matching() {
+        let ctx = ActiveAppContext {
+            vocabulary_hints: vec!["DictationSession".to_string(), "UniFFI".to_string()],
+            ..ActiveAppContext::default()
+        };
+        let lang = LanguagePreference::default();
+        let req = CleanupRequest {
+            raw_text: "dictation 你好 session and 你好uniffi",
+            confidence: 0.95,
+            context: &ctx,
+            language: &lang,
+            route: CleanupRoute::Local,
+        };
+        assert_eq!(
+            RuleBasedCleanupEngine.clean(&req).expect("unicode safe"),
+            "dictation 你好 session and 你好uniffi"
+        );
+    }
+
+    #[test]
+    fn rule_engine_matches_spaced_custom_vocabulary_phrases_of_any_length() {
+        let ctx = ActiveAppContext {
+            vocabulary_hints: vec![
+                "Acme Research".to_string(),
+                "Google Cloud Platform API".to_string(),
+            ],
+            ..ActiveAppContext::default()
+        };
+        let lang = LanguagePreference::default();
+        let req = CleanupRequest {
+            raw_text: "talk to acme research about google cloud platform api!",
+            confidence: 0.95,
+            context: &ctx,
+            language: &lang,
+            route: CleanupRoute::Local,
+        };
+        assert_eq!(
+            RuleBasedCleanupEngine.clean(&req).expect("spaced phrase"),
+            "talk to Acme Research about Google Cloud Platform API!"
+        );
+    }
+
+    #[test]
+    fn rule_engine_does_not_duplicate_punctuation_and_preserves_internal_commas() {
+        let ctx = ActiveAppContext {
+            vocabulary_hints: vec![
+                "A.I.".to_string(),
+                ".NET".to_string(),
+                "Objective-C++".to_string(),
+                "UniFFI".to_string(),
+                "DictationSession".to_string(),
+            ],
+            ..ActiveAppContext::default()
+        };
+        let lang = LanguagePreference::default();
+        let req = CleanupRequest {
+            raw_text: "local a.i. and a.i., (.net), objective-c++ and objective-c++, uni,ffi dicta,tion session",
+            confidence: 0.95,
+            context: &ctx,
+            language: &lang,
+            route: CleanupRoute::Local,
+        };
+        assert_eq!(
+            RuleBasedCleanupEngine
+                .clean(&req)
+                .expect("punct overlap & commas"),
+            "local A.I. and A.I., (.NET), Objective-C++ and Objective-C++, uni,ffi dicta,tion session"
         );
     }
 }

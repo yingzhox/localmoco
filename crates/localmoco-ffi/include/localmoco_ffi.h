@@ -93,6 +93,24 @@ bool localmoco_cleanup_text(
     uint8_t *out_route
 );
 
+/* Extended cleanup entry point accepting optional `window_title` and newline-delimited
+ * `vocabulary_hints` (either may be NULL). Exported under a distinct symbol so stale
+ * static archives fail at link time instead of misinterpreting the ABI. */
+bool localmoco_cleanup_text_v2(
+    const char *raw_text,
+    float confidence,
+    const char *app_id,
+    const char *app_name,
+    const char *surrounding_text,
+    const char *window_title,
+    const char *vocabulary_hints,
+    uint8_t lang_mode,
+    bool allow_cloud_boost,
+    float cloud_threshold,
+    char **out_cleaned,
+    uint8_t *out_route
+);
+
 #ifdef __cplusplus
 }
 #endif

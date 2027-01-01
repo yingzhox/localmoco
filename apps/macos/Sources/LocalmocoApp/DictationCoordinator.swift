@@ -119,7 +119,8 @@ final class DictationCoordinator {
         let currentSessionID = activeSessionID
 
         let context = ActiveAppContextReader.captureSnapshot(
-            includeSurroundingText: appState.surroundingCaretContext
+            includeSurroundingText: appState.surroundingCaretContext,
+            includeWindowTitle: appState.ideSymbolHints
         )
         let languageMode = appState.languageMode
         activeContext = context
@@ -182,6 +183,7 @@ final class DictationCoordinator {
             processID: 0,
             appID: "",
             appName: "Unknown",
+            windowTitle: nil,
             surroundingText: nil,
             focusedElement: nil
         )
@@ -206,6 +208,7 @@ final class DictationCoordinator {
 
         let currentSessionID = activeSessionID
         let languageMode = appState.languageMode
+        let vocabularyHints = appState.customVocabulary
         let allowCloudBoost = appState.allowCloudBoost
         let cloudThreshold = Float(appState.cloudEscalationThreshold)
         appState.hudState = .finalizing
@@ -229,6 +232,7 @@ final class DictationCoordinator {
                         rawText: speechOut.text,
                         confidence: speechOut.confidence,
                         context: context,
+                        vocabularyHints: vocabularyHints,
                         languageMode: languageMode,
                         allowCloudBoost: allowCloudBoost,
                         cloudThreshold: cloudThreshold
@@ -260,11 +264,14 @@ final class DictationCoordinator {
 
             await MainActor.run {
                 guard let self, !Task.isCancelled, self.activeSessionID == currentSessionID else { return }
-                let latencyMs = max(1, Int(Date().timeIntervalSince(finishStarted) * 1_000))
                 guard let result else {
                     self.resetAndHideHUD()
                     return
                 }
+
+                let inserted = result.shouldInject
+                    && ActiveAppContextReader.injectText(result.cleanedText, expectedContext: context)
+                let latencyMs = max(1, Int(Date().timeIntervalSince(finishStarted) * 1_000))
 
                 self.appState.recordHistory(
                     appName: context.appName,
@@ -273,9 +280,7 @@ final class DictationCoordinator {
                     cleanedText: result.cleanedText
                 )
 
-                if result.shouldInject,
-                   ActiveAppContextReader.injectText(result.cleanedText, expectedContext: context)
-                {
+                if inserted {
                     self.appState.hudState = .inserted(appName: context.appName, latencyMs: latencyMs)
                 } else {
                     self.appState.hudState = .captured(appName: context.appName, latencyMs: latencyMs)

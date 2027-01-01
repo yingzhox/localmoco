@@ -48,29 +48,37 @@ enum LocalmocoCore {
         rawText: String,
         confidence: Float,
         context: LocalAppContext,
+        vocabularyHints: [String] = [],
         languageMode: LanguageModeOption,
         allowCloudBoost: Bool,
         cloudThreshold: Float
     ) -> CleanupOutput {
         var cleanedPtr: UnsafeMutablePointer<CChar>?
         var route: UInt8 = 0
+        let joinedHints: String? = vocabularyHints.isEmpty ? nil : vocabularyHints.joined(separator: "\n")
 
         let ok = rawText.withCString { rawPtr in
             context.appID.withCString { appIDPtr in
                 context.appName.withCString { appNamePtr in
                     withOptionalCString(context.surroundingText) { surroundingPtr in
-                        localmoco_cleanup_text(
-                            rawPtr,
-                            confidence,
-                            appIDPtr,
-                            appNamePtr,
-                            surroundingPtr,
-                            languageMode.ffiCode,
-                            allowCloudBoost,
-                            cloudThreshold,
-                            &cleanedPtr,
-                            &route
-                        )
+                        withOptionalCString(context.windowTitle) { windowTitlePtr in
+                            withOptionalCString(joinedHints) { hintsPtr in
+                                localmoco_cleanup_text_v2(
+                                    rawPtr,
+                                    confidence,
+                                    appIDPtr,
+                                    appNamePtr,
+                                    surroundingPtr,
+                                    windowTitlePtr,
+                                    hintsPtr,
+                                    languageMode.ffiCode,
+                                    allowCloudBoost,
+                                    cloudThreshold,
+                                    &cleanedPtr,
+                                    &route
+                                )
+                            }
+                        }
                     }
                 }
             }

@@ -17,7 +17,9 @@ pub mod wav;
 pub use audio::{AudioFormat, AudioFrame, EnergyVad, FrameChunker, VadEngine, VadState};
 pub use cleanup::{HybridCleanupEngine, RuleBasedCleanupEngine};
 pub use config::{AppConfig, ConfigDiagnostic, DiagnosticSeverity, HudPlacement};
-pub use context::{ActiveAppContext, PrivacyPolicy};
+pub use context::{
+    ActiveAppContext, PrivacyPolicy, extract_window_vocabulary_hints, merge_vocabulary_hints,
+};
 pub use engine::{
     CleanupEngine, CleanupRequest, CleanupRoute, NoopCleanupEngine, TranscriptChunk,
     TranscriptionEngine,

@@ -12,6 +12,7 @@ use localmoco_core::{
     CompatibilityStatus, CoreError, DictationSession, EnergyVad, FrameChunker, HybridCleanupEngine,
     LanguagePreference, PrivacyPolicy, RuleBasedCleanupEngine, TranscriptChunk,
     TranscriptionEngine, VadEngine, VadState, check_language_compatibility, find_model,
+    merge_vocabulary_hints,
 };
 
 #[cfg(test)]
@@ -442,6 +443,51 @@ pub unsafe extern "C" fn localmoco_cleanup_text(
     out_cleaned: *mut *mut c_char,
     out_route: *mut u8,
 ) -> bool {
+    // SAFETY: Caller guarantees all pointer invariants required by `localmoco_cleanup_text_v2`.
+    unsafe {
+        localmoco_cleanup_text_v2(
+            raw_text,
+            confidence,
+            app_id,
+            app_name,
+            surrounding_text,
+            ptr::null(),
+            ptr::null(),
+            lang_mode,
+            allow_cloud_boost,
+            cloud_threshold,
+            out_cleaned,
+            out_route,
+        )
+    }
+}
+
+/// Extended cleanup entry point accepting optional `window_title` and newline-delimited
+/// `vocabulary_hints` (either may be null). Exported as a distinct symbol so stale static
+/// archives fail at link time instead of silently mismatching the C ABI.
+///
+/// Always initializes `*out_cleaned = NULL` before returning `false` on error.
+///
+/// # Safety
+/// String input pointers must each be null or valid NUL-terminated C strings.
+/// Any non-null output pointer must be valid and writable; any non-null string written to
+/// `out_cleaned` must be freed with [`localmoco_string_free`].
+#[allow(unsafe_code, clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn localmoco_cleanup_text_v2(
+    raw_text: *const c_char,
+    confidence: f32,
+    app_id: *const c_char,
+    app_name: *const c_char,
+    surrounding_text: *const c_char,
+    window_title: *const c_char,
+    vocabulary_hints: *const c_char,
+    lang_mode: u8,
+    allow_cloud_boost: bool,
+    cloud_threshold: f32,
+    out_cleaned: *mut *mut c_char,
+    out_route: *mut u8,
+) -> bool {
     catch_unwind(AssertUnwindSafe(|| {
         if !out_cleaned.is_null() {
             // SAFETY: Caller guarantees `out_cleaned` is writable when non-null.
@@ -454,11 +500,25 @@ pub unsafe extern "C" fn localmoco_cleanup_text(
         let Some(raw) = (unsafe { c_str_to_string(raw_text) }) else {
             return false;
         };
+        let custom_vocab: Vec<String> =
+            if let Some(raw_hints) = unsafe { c_str_to_string(vocabulary_hints) } {
+                raw_hints
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty())
+                    .map(ToOwned::to_owned)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+        let title = unsafe { c_str_to_string(window_title) };
+        let merged_hints = merge_vocabulary_hints(&custom_vocab, title.as_deref());
+
         let context = ActiveAppContext {
             app_id: unsafe { c_str_to_string(app_id) }.unwrap_or_default(),
             app_name: unsafe { c_str_to_string(app_name) }.unwrap_or_default(),
             surrounding_text: unsafe { c_str_to_string(surrounding_text) },
-            vocabulary_hints: Vec::new(),
+            vocabulary_hints: merged_hints,
         };
 
         let policy = PrivacyPolicy {
@@ -616,20 +676,25 @@ mod tests {
 
     #[test]
     #[allow(unsafe_code)]
-    fn c_abi_cleanup_text_strips_fillers_and_enforces_privacy_blocklist() {
-        let raw = CString::new("  uh,  let's   um  ship   it  ").expect("cstring");
+    fn c_abi_cleanup_text_strips_fillers_applies_vocab_and_enforces_privacy_blocklist() {
+        let raw = CString::new("  uh,  open settings view in uniffi  ").expect("cstring");
         let ghostty = CString::new("com.mitchellh.ghostty").expect("cstring");
         let ghostty_name = CString::new("Ghostty").expect("cstring");
+        let window_title =
+            CString::new("SettingsView.swift — localmoco — Cursor").expect("cstring");
+        let vocab = CString::new("Localmoco\nUniFFI\n").expect("cstring");
         let mut cleaned_ptr: *mut c_char = ptr::null_mut();
         let mut route: u8 = 99;
 
         unsafe {
-            assert!(localmoco_cleanup_text(
+            assert!(localmoco_cleanup_text_v2(
                 raw.as_ptr(),
                 0.50,
                 ghostty.as_ptr(),
                 ghostty_name.as_ptr(),
                 ptr::null(),
+                window_title.as_ptr(),
+                vocab.as_ptr(),
                 LANG_ENGLISH,
                 true,
                 0.80,
@@ -639,7 +704,7 @@ mod tests {
             assert_eq!(route, ROUTE_LOCAL);
             assert!(!cleaned_ptr.is_null());
             let cleaned = CStr::from_ptr(cleaned_ptr).to_string_lossy().into_owned();
-            assert_eq!(cleaned, "let's ship it");
+            assert_eq!(cleaned, "open SettingsView in UniFFI");
             localmoco_string_free(cleaned_ptr);
         }
     }

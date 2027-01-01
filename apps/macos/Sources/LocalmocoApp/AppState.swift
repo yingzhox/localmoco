@@ -83,7 +83,7 @@ struct BlockedAppItem: Identifiable, Sendable {
     let name: String
 }
 
-struct TranscriptHistoryItem: Identifiable, Sendable {
+struct TranscriptHistoryItem: Identifiable, Codable, Sendable {
     let id: UUID
     let appName: String
     let timestamp: Date
@@ -99,8 +99,11 @@ struct TranscriptHistoryItem: Identifiable, Sendable {
 @MainActor
 @Observable
 final class LocalmocoAppState {
+    @ObservationIgnored private let store: LocalmocoStore
+    @ObservationIgnored private var isHydrating: Bool = false
+
     // Visual theme & HUD
-    var finish: SteelFinish = .brushedSteel
+    var finish: SteelFinish = .brushedSteel { didSet { persistIfReady() } }
     var selectedSettingsTab: SettingsTab = .general
     var hudState: DictationHUDState = .idle
     var isHUDVisible: Bool = false
@@ -110,10 +113,10 @@ final class LocalmocoAppState {
     // General
     var pushToTalkLabel: String = "Right ⌘"
     var handsFreeLabel: String = "2× Right ⌘"
-    var hudPlacement: HUDPlacementOption = .bottomCenter
-    var showLiveWordsInHUD: Bool = true
-    var soundCuesEnabled: Bool = true
-    var launchAtLogin: Bool = true
+    var hudPlacement: HUDPlacementOption = .bottomCenter { didSet { persistIfReady() } }
+    var showLiveWordsInHUD: Bool = true { didSet { persistIfReady() } }
+    var soundCuesEnabled: Bool = true { didSet { persistIfReady() } }
+    var launchAtLogin: Bool = true { didSet { persistIfReady() } }
 
     // Voice & Audio
     var selectedMicrophone: String = "System Default Microphone"
@@ -184,9 +187,9 @@ final class LocalmocoAppState {
     ]
 
     // Context & Style
-    var adaptiveAppTone: Bool = true
-    var surroundingCaretContext: Bool = true
-    var ideSymbolHints: Bool = true
+    var adaptiveAppTone: Bool = true { didSet { persistIfReady() } }
+    var surroundingCaretContext: Bool = true { didSet { persistIfReady() } }
+    var ideSymbolHints: Bool = true { didSet { persistIfReady() } }
     var customVocabulary: [String] = [
         "Localmoco",
         "DictationSession",
@@ -194,12 +197,12 @@ final class LocalmocoAppState {
         "UniFFI",
         "localmoco-core",
         "CGEventTap",
-    ]
+    ] { didSet { persistIfReady() } }
 
     // Privacy (mirrors `PrivacyPolicy::default()` in `crates/localmoco-core/src/context.rs`)
-    var allowCloudBoost: Bool = false
+    var allowCloudBoost: Bool = false { didSet { persistIfReady() } }
     var showCloudBoostDrawer: Bool = false
-    var cloudEscalationThreshold: Double = 0.78
+    var cloudEscalationThreshold: Double = 0.78 { didSet { persistIfReady() } }
     var blockedApps: [BlockedAppItem] = [
         BlockedAppItem(id: "com.1password.1password", name: "1Password"),
         BlockedAppItem(id: "com.agilebits.onepassword7", name: "1Password 7"),
@@ -209,8 +212,34 @@ final class LocalmocoAppState {
     ]
 
     // History
-    var showRawASRInHistory: Bool = false
-    var history: [TranscriptHistoryItem] = []
+    var showRawASRInHistory: Bool = false { didSet { persistIfReady() } }
+    var history: [TranscriptHistoryItem] = [] { didSet { persistIfReady() } }
+    var historyErrorMessage: String?
+
+    init(store: LocalmocoStore = .shared) {
+        self.store = store
+        if let saved = store.load() {
+            isHydrating = true
+            if let savedFinish = SteelFinish(rawValue: saved.finishRawValue) {
+                finish = savedFinish
+            }
+            if let savedPlacement = HUDPlacementOption(rawValue: saved.hudPlacementRawValue) {
+                hudPlacement = savedPlacement
+            }
+            showLiveWordsInHUD = saved.showLiveWordsInHUD
+            soundCuesEnabled = saved.soundCuesEnabled
+            launchAtLogin = saved.launchAtLogin
+            adaptiveAppTone = saved.adaptiveAppTone
+            surroundingCaretContext = saved.surroundingCaretContext
+            ideSymbolHints = saved.ideSymbolHints
+            customVocabulary = saved.customVocabulary
+            allowCloudBoost = saved.allowCloudBoost
+            cloudEscalationThreshold = saved.cloudEscalationThreshold
+            showRawASRInHistory = saved.showRawASRInHistory
+            history = Array(saved.history.prefix(50))
+            isHydrating = false
+        }
+    }
 
     var privacyStatusLabel: String {
         allowCloudBoost ? "Hybrid Boost" : "100% On-Device"
@@ -240,9 +269,53 @@ final class LocalmocoAppState {
             rawText: rawText,
             cleanedText: cleanedText
         )
-        history.insert(item, at: 0)
-        if history.count > 50 {
-            history.removeLast(history.count - 50)
+        historyErrorMessage = nil
+        // Single capped assignment publishes exactly one snapshot to the background writer.
+        history = Array(([item] + history).prefix(50))
+    }
+
+    @discardableResult
+    func clearHistory() -> Bool {
+        let clearedSnapshot = makePersistedSnapshot(historyOverride: [])
+        do {
+            try store.saveSync(clearedSnapshot)
+            isHydrating = true
+            history = []
+            isHydrating = false
+            historyErrorMessage = nil
+            return true
+        } catch {
+            historyErrorMessage = "Could not clear saved history: \(error.localizedDescription)"
+            return false
         }
+    }
+
+    func flushPersistence() {
+        store.flush()
+    }
+
+    private func makePersistedSnapshot(
+        historyOverride: [TranscriptHistoryItem]? = nil
+    ) -> PersistedAppState {
+        PersistedAppState(
+            finishRawValue: finish.rawValue,
+            hudPlacementRawValue: hudPlacement.rawValue,
+            showLiveWordsInHUD: showLiveWordsInHUD,
+            soundCuesEnabled: soundCuesEnabled,
+            launchAtLogin: launchAtLogin,
+            adaptiveAppTone: adaptiveAppTone,
+            surroundingCaretContext: surroundingCaretContext,
+            ideSymbolHints: ideSymbolHints,
+            customVocabulary: customVocabulary,
+            allowCloudBoost: allowCloudBoost,
+            cloudEscalationThreshold: cloudEscalationThreshold,
+            showRawASRInHistory: showRawASRInHistory,
+            history: historyOverride ?? history
+        )
+    }
+
+    private func persistIfReady() {
+        guard !isHydrating else { return }
+        store.saveAsync(makePersistedSnapshot())
     }
 }

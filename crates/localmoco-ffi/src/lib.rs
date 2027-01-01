@@ -276,7 +276,8 @@ pub extern "C" fn localmoco_session_new() -> *mut LocalmocoSessionHandle {
                 BufferingStubAsr::default(),
                 HybridCleanupEngine::new(RuleBasedCleanupEngine),
                 PrivacyPolicy::default(),
-            ),
+            )
+            .with_vad_gating(true),
             chunker: FrameChunker::new(default_sample_rate_hz(), DEFAULT_FRAME_MS),
             frontend: AudioFrontendConfig::default(),
         };
@@ -442,13 +443,18 @@ pub unsafe extern "C" fn localmoco_session_push_audio(
             len,
             ptr::null_mut(),
             ptr::null_mut(),
+            ptr::null_mut(),
         )
     }
 }
 
 /// Ingests 16 kHz mono float32 PCM samples and reports Hands-Free turn-completion status.
 ///
-/// Always initializes `*out_turn_complete = false` and `*out_turn_probability = 0.0` when non-null.
+/// Stops forwarding at the first `TurnDecision::Complete` frame so post-boundary speech is
+/// neither sent to ASR nor buffered inside the chunker, and writes the exact consumed sample
+/// count into `*out_consumed_samples` so the caller can retain the remainder for the next turn.
+/// Always initializes `*out_turn_complete = false`, `*out_turn_probability = 0.0`, and
+/// `*out_consumed_samples = 0` when non-null.
 ///
 /// # Safety
 /// `handle` must be null or a live, exclusively accessed [`LocalmocoSessionHandle`].
@@ -463,6 +469,7 @@ pub unsafe extern "C" fn localmoco_session_push_audio_with_turn(
     len: usize,
     out_turn_complete: *mut bool,
     out_turn_probability: *mut f32,
+    out_consumed_samples: *mut usize,
 ) -> bool {
     catch_unwind(AssertUnwindSafe(|| {
         if !out_turn_complete.is_null() {
@@ -477,6 +484,12 @@ pub unsafe extern "C" fn localmoco_session_push_audio_with_turn(
                 *out_turn_probability = 0.0;
             }
         }
+        if !out_consumed_samples.is_null() {
+            // SAFETY: Caller guarantees `out_consumed_samples` is writable when non-null.
+            unsafe {
+                *out_consumed_samples = 0;
+            }
+        }
 
         // SAFETY: Caller guarantees `handle` is valid and exclusively accessed.
         let Some(state) = (unsafe { handle.as_mut() }) else {
@@ -489,18 +502,25 @@ pub unsafe extern "C" fn localmoco_session_push_audio_with_turn(
             return false;
         }
 
-        let mut any_complete = false;
+        let mut turn_complete = false;
         let mut latest_prob = 0.0_f32;
+        let mut offset = 0usize;
         // SAFETY: Caller guarantees `samples` is properly aligned and readable for `len` `f32` elements.
         let slice = unsafe { std::slice::from_raw_parts(samples, len) };
-        for frame in state.chunker.push_samples(slice) {
+        while offset < slice.len() {
+            let (maybe_frame, consumed) = state.chunker.push_until_frame(&slice[offset..]);
+            offset = offset.saturating_add(consumed);
+            let Some(frame) = maybe_frame else {
+                break;
+            };
             let Ok(step) = state.session.push_audio_step(&frame) else {
                 return false;
             };
             if let Some(decision) = step.turn_decision {
                 latest_prob = decision.completion_probability();
                 if matches!(decision, TurnDecision::Complete { .. }) {
-                    any_complete = true;
+                    turn_complete = true;
+                    break;
                 }
             }
         }
@@ -508,13 +528,19 @@ pub unsafe extern "C" fn localmoco_session_push_audio_with_turn(
         if !out_turn_complete.is_null() {
             // SAFETY: Caller guarantees `out_turn_complete` is writable when non-null.
             unsafe {
-                *out_turn_complete = any_complete;
+                *out_turn_complete = turn_complete;
             }
         }
         if !out_turn_probability.is_null() {
             // SAFETY: Caller guarantees `out_turn_probability` is writable when non-null.
             unsafe {
                 *out_turn_probability = latest_prob;
+            }
+        }
+        if !out_consumed_samples.is_null() {
+            // SAFETY: Caller guarantees `out_consumed_samples` is writable when non-null.
+            unsafe {
+                *out_consumed_samples = offset;
             }
         }
         true
@@ -1297,6 +1323,7 @@ mod tests {
         let full_silence = vec![0.0_f32; 9_600]; // 600 ms silence
         let mut turn_complete = true;
         let mut turn_prob = -1.0_f32;
+        let mut consumed = 0usize;
 
         unsafe {
             assert!(!localmoco_session_configure_frontend(
@@ -1327,8 +1354,10 @@ mod tests {
                 speech.len(),
                 &raw mut turn_complete,
                 &raw mut turn_prob,
+                &raw mut consumed,
             ));
             assert!(!turn_complete);
+            assert_eq!(consumed, speech.len());
 
             assert!(localmoco_session_push_audio_with_turn(
                 handle,
@@ -1336,20 +1365,43 @@ mod tests {
                 short_silence.len(),
                 &raw mut turn_complete,
                 &raw mut turn_prob,
+                &raw mut consumed,
             ));
             assert!(!turn_complete);
+            assert_eq!(consumed, short_silence.len());
 
+            // Batch containing completing silence + next-turn speech + short pause must stop
+            // at the completion boundary without forwarding or buffering post-turn audio.
+            let mut combined = full_silence;
+            combined.extend_from_slice(&speech);
+            combined.extend_from_slice(&short_silence);
             assert!(localmoco_session_push_audio_with_turn(
                 handle,
-                full_silence.as_ptr(),
-                full_silence.len(),
+                combined.as_ptr(),
+                combined.len(),
                 &raw mut turn_complete,
                 &raw mut turn_prob,
+                &raw mut consumed,
             ));
             assert!(turn_complete);
             assert!((turn_prob - 1.0).abs() < f32::EPSILON);
+            assert!(consumed < combined.len());
 
-            localmoco_session_cancel(handle);
+            let mut cleaned_ptr: *mut c_char = ptr::null_mut();
+            let mut audio_ms: u64 = 0;
+            let mut route: u8 = 99;
+            assert!(localmoco_session_finish(
+                handle,
+                &raw mut cleaned_ptr,
+                &raw mut audio_ms,
+                &raw mut route,
+            ));
+            // 300 ms speech + 6*30 ms hangover = 480 ms (excludes the trailing 300 ms next-turn speech).
+            assert_eq!(audio_ms, 480);
+            if !cleaned_ptr.is_null() {
+                localmoco_string_free(cleaned_ptr);
+            }
+
             localmoco_session_free(handle);
         }
     }

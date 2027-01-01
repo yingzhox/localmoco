@@ -646,6 +646,7 @@ fn run_one_case(case: &EvalCase, synthetic_pcm: &[f32], policy: &PrivacyPolicy) 
         },
         policy.clone(),
     )
+    .with_vad_gating(true)
     .with_language(case.language.clone());
 
     session

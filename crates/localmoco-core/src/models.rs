@@ -1174,7 +1174,7 @@ mod tests {
             if let Some(metrics) = model.metrics {
                 assert!((1..=5).contains(&metrics.quality_score));
                 assert!((1..=5).contains(&metrics.speed_score));
-                assert!(!metrics.quality_label.is_empty());
+                assert_ne!(metrics.quality_label, "");
             }
             assert_eq!(model.meets_ram_target(), model.active_ram_mb < 500);
             assert_eq!(model.meets_latency_target(), model.typical_latency_ms < 400);

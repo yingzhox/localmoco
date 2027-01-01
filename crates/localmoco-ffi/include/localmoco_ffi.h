@@ -94,13 +94,15 @@ bool localmoco_session_push_audio(
     size_t len
 );
 
-/* Feeds 16 kHz mono float32 PCM samples and reports Hands-Free turn-completion status. */
+/* Feeds 16 kHz mono float32 PCM samples and reports Hands-Free turn-completion status.
+ * Stops at the first Complete turn frame and writes consumed sample count into `*out_consumed_samples`. */
 bool localmoco_session_push_audio_with_turn(
     LocalmocoSessionHandle *handle,
     const float *samples,
     size_t len,
     bool *out_turn_complete,
-    float *out_turn_probability
+    float *out_turn_probability,
+    size_t *out_consumed_samples
 );
 
 /* Transitions Recording -> Finalizing -> Idle and writes outputs.

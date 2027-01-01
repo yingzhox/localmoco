@@ -312,6 +312,7 @@ actor LocalmocoCoreSession {
         let ok: Bool
         let turnComplete: Bool
         let completionProbability: Float
+        let consumedSamples: Int
     }
 
     @discardableResult
@@ -324,23 +325,31 @@ actor LocalmocoCoreSession {
 
     func pushAudioWithTurn(_ samples: [Float]) -> TurnAudioStatus {
         guard let handle else {
-            return TurnAudioStatus(ok: false, turnComplete: false, completionProbability: 0)
+            return TurnAudioStatus(
+                ok: false,
+                turnComplete: false,
+                completionProbability: 0,
+                consumedSamples: 0
+            )
         }
         var turnComplete = false
         var probability: Float = 0
+        var consumedSamples: Int = 0
         let ok = samples.withUnsafeBufferPointer { buf in
             localmoco_session_push_audio_with_turn(
                 handle,
                 buf.baseAddress,
                 buf.count,
                 &turnComplete,
-                &probability
+                &probability,
+                &consumedSamples
             )
         }
         return TurnAudioStatus(
             ok: ok,
             turnComplete: turnComplete,
-            completionProbability: probability
+            completionProbability: probability,
+            consumedSamples: consumedSamples
         )
     }
 

@@ -236,18 +236,30 @@ struct SettingsView: View {
                 }
             }
 
-            settingsGroup(palette: palette) {
-                toggleRow(
-                    "Clear Voice (Noise Suppression)",
-                    subtitle: "Denoises fan and background noise before VAD/ASR. Keep off on quiet mics.",
-                    isOn: $appState.clearVoiceEnabled,
-                    palette: palette,
-                    showDivider: false
-                )
-                if appState.clearVoiceEnabled {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    Text("Stage-0 Audio Frontend")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(palette.textSecondary)
+                    Text("Preview · ONNX runtime pending")
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(palette.statusWarning)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                }
+
+                settingsGroup(palette: palette) {
+                    toggleRow(
+                        "Clear Voice (Noise Suppression)",
+                        subtitle: "GTCRN (0.5 MB · 7 MB RAM · 0.41 ms) or DeepFilterNet3 (8.6 MB). Disabled until ONNX runtime is linked.",
+                        isOn: $appState.clearVoiceEnabled,
+                        palette: palette,
+                        showDivider: false
+                    )
                     settingRow(
                         "Denoiser Model",
-                        subtitle: "GTCRN: 0.5 MB · 7 MB RAM · 0.41 ms · -14.5pp WER @ 0 dB. DF3: 8.6 MB · -44 dB floor.",
+                        subtitle: "Benchmarked: GTCRN (-14.5pp WER @ 0 dB white) · DeepFilterNet3 (-44 dB floor).",
                         palette: palette
                     ) {
                         Picker("", selection: $appState.selectedEnhancerModelID) {
@@ -258,30 +270,28 @@ struct SettingsView: View {
                         .labelsHidden()
                         .frame(width: 215)
                     }
+                    toggleRow(
+                        "Neural VAD (Silero v6.3)",
+                        subtitle: "2.2 MB · 0.06 ms/chunk · 0.92 F1 vs 0.71 energy gating. Disabled until ONNX runtime is linked.",
+                        isOn: $appState.neuralVadEnabled,
+                        palette: palette
+                    )
+                    toggleRow(
+                        "Smart Turn (Hands-Free)",
+                        subtitle: "8.7 MB · 17 ms CPU · 23 languages for 2× Right ⌘ pauses. Disabled until ONNX + Hands-Free turn wiring lands.",
+                        isOn: $appState.smartTurnEnabled,
+                        palette: palette
+                    )
                 }
-                toggleRow(
-                    "Neural VAD (Silero v6.3)",
-                    subtitle: "2.2 MB · 0.06 ms/chunk · 0.92 F1 vs 0.71 energy gating on fan and keyboard noise.",
-                    isOn: $appState.neuralVadEnabled,
-                    palette: palette
-                )
-                toggleRow(
-                    "Smart Turn (Hands-Free)",
-                    subtitle: "8.7 MB · 17 ms CPU · waits through mid-thought pauses in 2× Right ⌘ mode (23 langs).",
-                    isOn: $appState.smartTurnEnabled,
-                    palette: palette
-                )
+                .disabled(true)
+                .opacity(0.65)
             }
-
-            Text("Stage-0 ONNX weights (~11.4 MB combined for GTCRN + Silero v6.3 + Smart Turn v3.2) are downloaded separately; toggles currently persist preferences and drive core VAD/timeout.")
-                .font(.system(size: 11))
-                .foregroundStyle(palette.textMuted)
 
             DisclosureGroup(isExpanded: $appState.showAdvancedAudio) {
                 VStack(alignment: .leading, spacing: 12) {
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
-                            Text("VAD Sensitivity")
+                            Text("VAD Sensitivity (Core Fallback)")
                                 .font(.system(size: 12.5))
                                 .foregroundStyle(palette.textSecondary)
                             Spacer()
@@ -290,7 +300,7 @@ struct SettingsView: View {
                                 .foregroundStyle(palette.textPrimary)
                         }
                         Slider(value: $appState.vadSensitivity, in: 0.1...0.95)
-                        Text("Higher sensitivity detects quieter speech; lower rejects keyboard and fan noise.")
+                        Text("Configures Rust core EnergyVad when Apple speech engines are unavailable; higher detects quieter speech.")
                             .font(.system(size: 11.5))
                             .foregroundStyle(palette.textMuted)
                     }
@@ -300,16 +310,21 @@ struct SettingsView: View {
                             Text("Hands-Free Silence Timeout")
                                 .font(.system(size: 12.5))
                                 .foregroundStyle(palette.textSecondary)
+                            Text("Pending live Hands-Free wiring")
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundStyle(palette.textMuted)
                             Spacer()
                             Text("\(Int(appState.silenceTimeoutMs.rounded())) ms")
                                 .font(.system(size: 12, design: .monospaced))
                                 .foregroundStyle(palette.textPrimary)
                         }
                         Slider(value: $appState.silenceTimeoutMs, in: 500...2_500, step: 50)
-                        Text("Baseline pause duration before ending a Hands-Free utterance when Smart Turn is off.")
+                            .disabled(true)
+                        Text("Disabled until macOS Hands-Free capture routes through the Rust turn-detection loop.")
                             .font(.system(size: 11.5))
                             .foregroundStyle(palette.textMuted)
                     }
+                    .opacity(0.65)
                 }
                 .padding(.top, 8)
             } label: {

@@ -74,8 +74,10 @@ pub struct DictationSession<
     active_language: LanguagePreference,
     state: SessionState,
     active_context: ActiveAppContext,
+    vad_gating_enabled: bool,
     hands_free: bool,
     recorded_ms: u64,
+    voiced_speech_ms: u64,
     trailing_silence_ms: u64,
     last_turn_eval_silence_ms: Option<u64>,
     last_turn_decision: Option<TurnDecision>,
@@ -102,8 +104,10 @@ where
             active_language: default_language,
             state: SessionState::Idle,
             active_context: ActiveAppContext::default(),
+            vad_gating_enabled: false,
             hands_free: false,
             recorded_ms: 0,
+            voiced_speech_ms: 0,
             trailing_silence_ms: 0,
             last_turn_eval_silence_ms: None,
             last_turn_decision: None,
@@ -120,6 +124,16 @@ where
     V: VadEngine,
     D: TurnDetector,
 {
+    /// Enables or disables dropping `VadState::Silence` frames before forwarding audio to ASR.
+    ///
+    /// Defaults to `false` on [`DictationSession::new`] so existing callers that forward raw or
+    /// pre-filtered audio to an ASR engine retain unconditional frame delivery.
+    #[must_use]
+    pub const fn with_vad_gating(mut self, enabled: bool) -> Self {
+        self.vad_gating_enabled = enabled;
+        self
+    }
+
     /// Replaces the Stage-0 speech enhancement engine (default: [`PassthroughEnhancer`]).
     #[must_use]
     pub fn with_enhancer<E2: AudioEnhancer>(
@@ -138,8 +152,10 @@ where
             active_language: self.active_language,
             state: self.state,
             active_context: self.active_context,
+            vad_gating_enabled: self.vad_gating_enabled,
             hands_free: self.hands_free,
             recorded_ms: self.recorded_ms,
+            voiced_speech_ms: self.voiced_speech_ms,
             trailing_silence_ms: self.trailing_silence_ms,
             last_turn_eval_silence_ms: self.last_turn_eval_silence_ms,
             last_turn_decision: self.last_turn_decision,
@@ -162,8 +178,10 @@ where
             active_language: self.active_language,
             state: self.state,
             active_context: self.active_context,
+            vad_gating_enabled: self.vad_gating_enabled,
             hands_free: self.hands_free,
             recorded_ms: self.recorded_ms,
+            voiced_speech_ms: self.voiced_speech_ms,
             trailing_silence_ms: self.trailing_silence_ms,
             last_turn_eval_silence_ms: self.last_turn_eval_silence_ms,
             last_turn_decision: self.last_turn_decision,
@@ -189,8 +207,10 @@ where
             active_language: self.active_language,
             state: self.state,
             active_context: self.active_context,
+            vad_gating_enabled: self.vad_gating_enabled,
             hands_free: self.hands_free,
             recorded_ms: self.recorded_ms,
+            voiced_speech_ms: self.voiced_speech_ms,
             trailing_silence_ms: self.trailing_silence_ms,
             last_turn_eval_silence_ms: self.last_turn_eval_silence_ms,
             last_turn_decision: self.last_turn_decision,
@@ -236,9 +256,10 @@ where
         self.hands_free
     }
 
+    /// Duration of active voiced speech (excluding VAD hangover frames) in the current turn.
     #[must_use]
     pub const fn speech_duration_ms(&self) -> u64 {
-        self.recorded_ms
+        self.voiced_speech_ms
     }
 
     #[must_use]
@@ -326,6 +347,9 @@ where
         match vad_state {
             VadState::Speech => {
                 self.recorded_ms = self.recorded_ms.saturating_add(frame_ms);
+                if !self.vad.in_hangover() {
+                    self.voiced_speech_ms = self.voiced_speech_ms.saturating_add(frame_ms);
+                }
                 self.trailing_silence_ms = 0;
                 self.last_turn_eval_silence_ms = None;
                 self.last_turn_decision = None;
@@ -338,9 +362,15 @@ where
             }
             VadState::Silence => {
                 self.trailing_silence_ms = self.trailing_silence_ms.saturating_add(frame_ms);
+                let partial = if self.vad_gating_enabled {
+                    None
+                } else {
+                    self.recorded_ms = self.recorded_ms.saturating_add(frame_ms);
+                    self.asr.push_audio(&enhanced)?
+                };
                 let turn_decision = self.maybe_evaluate_turn()?;
                 Ok(AudioStep {
-                    partial: None,
+                    partial,
                     vad_state,
                     turn_decision,
                 })
@@ -430,6 +460,7 @@ where
         self.vad.reset();
         self.turn_detector.reset();
         self.recorded_ms = 0;
+        self.voiced_speech_ms = 0;
         self.trailing_silence_ms = 0;
         self.last_turn_eval_silence_ms = None;
         self.last_turn_decision = None;
@@ -455,7 +486,7 @@ where
     }
 
     fn maybe_evaluate_turn(&mut self) -> Result<Option<TurnDecision>, CoreError> {
-        if !self.hands_free || self.recorded_ms == 0 {
+        if !self.hands_free || self.voiced_speech_ms == 0 {
             return Ok(None);
         }
         let min_pause = self.turn_detector.min_pause_ms();
@@ -482,7 +513,7 @@ where
         let decision = self.turn_detector.evaluate(&TurnEvaluationInput {
             recent_audio: &recent_audio,
             trailing_silence_ms: self.trailing_silence_ms,
-            speech_duration_ms: self.recorded_ms,
+            speech_duration_ms: self.voiced_speech_ms,
         })?;
         self.last_turn_decision = Some(decision);
         Ok(Some(decision))
@@ -756,17 +787,22 @@ mod tests {
 
     #[test]
     fn stage0_enhancer_runs_before_vad_and_asr_and_gates_silence() {
+        use std::borrow::Cow;
+
         #[derive(Debug)]
         struct GainEnhancer(f32);
         impl AudioEnhancer for GainEnhancer {
             fn id(&self) -> &'static str {
                 "gain-test"
             }
-            fn enhance(&mut self, frame: &AudioFrame) -> Result<AudioFrame, CoreError> {
-                Ok(AudioFrame {
+            fn enhance<'a>(
+                &mut self,
+                frame: &'a AudioFrame,
+            ) -> Result<Cow<'a, AudioFrame>, CoreError> {
+                Ok(Cow::Owned(AudioFrame {
                     samples: frame.samples.iter().map(|s| s * self.0).collect(),
                     sample_rate_hz: frame.sample_rate_hz,
-                })
+                }))
             }
             fn reset(&mut self) {}
         }
@@ -777,6 +813,7 @@ mod tests {
             confidence: 0.96,
         };
         let mut session = DictationSession::new(asr, NoopCleanupEngine, PrivacyPolicy::default())
+            .with_vad_gating(true)
             .with_enhancer(GainEnhancer(0.01))
             .with_vad(EnergyVad::new(0.75, 0));
 
@@ -795,8 +832,73 @@ mod tests {
     }
 
     #[test]
+    fn default_session_forwards_silence_frames_unless_vad_gating_enabled() {
+        let mut session = DictationSession::new(
+            StubAsr {
+                frames_seen: 0,
+                final_text: "quiet".to_string(),
+                confidence: 0.95,
+            },
+            NoopCleanupEngine,
+            PrivacyPolicy::default(),
+        );
+        session
+            .start(ActiveAppContext::default())
+            .expect("start succeeds");
+        let quiet = AudioFrame {
+            samples: vec![0.0; 1_600], // 100 ms silence
+            sample_rate_hz: 16_000,
+        };
+        let step = session.push_audio_step(&quiet).expect("push succeeds");
+        assert_eq!(step.vad_state, VadState::Silence);
+        assert!(step.partial.is_some());
+        let out = session.finish().expect("finish succeeds");
+        assert_eq!(out.audio_duration_ms, 100);
+    }
+
+    #[test]
+    fn vad_hangover_frames_do_not_count_toward_minimum_turn_speech() {
+        let mut session = DictationSession::new(
+            StubAsr {
+                frames_seen: 0,
+                final_text: "spike".to_string(),
+                confidence: 0.9,
+            },
+            NoopCleanupEngine,
+            PrivacyPolicy::default(),
+        )
+        .with_vad_gating(true)
+        .with_vad(EnergyVad::new(0.75, 6))
+        .with_turn_detector(SilenceTimeoutTurnDetector::new(300, 200));
+
+        session
+            .start_hands_free(ActiveAppContext::default())
+            .expect("hands-free start");
+        let spike = AudioFrame {
+            samples: vec![0.25; 480], // 30 ms spike
+            sample_rate_hz: 16_000,
+        };
+        let silence = AudioFrame {
+            samples: vec![0.0; 480], // 30 ms silence
+            sample_rate_hz: 16_000,
+        };
+
+        let _ = session.push_audio_step(&spike).expect("spike");
+        // 6 hangover frames forward to ASR, followed by 12 silence frames (360 ms > 300 ms timeout).
+        for _ in 0..18 {
+            let step = session.push_audio_step(&silence).expect("silence");
+            assert!(
+                step.turn_decision.is_none_or(|d| !d.is_complete()),
+                "single 30 ms spike + hangover must not satisfy 200 ms min_speech_ms"
+            );
+        }
+        assert_eq!(session.speech_duration_ms(), 30);
+    }
+
+    #[test]
     #[allow(clippy::too_many_lines)]
     fn hands_free_smart_turn_tracks_bounded_window_and_unloads_all_stage0_models() {
+        use std::borrow::Cow;
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -809,8 +911,11 @@ mod tests {
             fn unload(&mut self) {
                 self.0.fetch_add(1, Ordering::SeqCst);
             }
-            fn enhance(&mut self, frame: &AudioFrame) -> Result<AudioFrame, CoreError> {
-                Ok(frame.clone())
+            fn enhance<'a>(
+                &mut self,
+                frame: &'a AudioFrame,
+            ) -> Result<Cow<'a, AudioFrame>, CoreError> {
+                Ok(Cow::Borrowed(frame))
             }
             fn reset(&mut self) {}
         }

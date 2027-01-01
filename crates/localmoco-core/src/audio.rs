@@ -1,5 +1,7 @@
 //! Audio framing, resampling, RMS metering, and Voice Activity Detection (VAD).
 
+use std::borrow::Cow;
+
 use crate::error::CoreError;
 
 /// PCM audio format expected by Localmoco ASR engines.
@@ -146,6 +148,39 @@ impl FrameChunker {
         frames
     }
 
+    /// Appends up to the number of samples needed to complete one fixed-size frame.
+    ///
+    /// Returns `(Some(frame), consumed)` as soon as a full frame is assembled, leaving any
+    /// remaining slice elements unconsumed so callers can stop cleanly at a turn boundary.
+    /// Returns `(None, samples.len())` when fewer than a full frame are available in total.
+    pub fn push_until_frame(&mut self, samples: &[f32]) -> (Option<AudioFrame>, usize) {
+        let needed = self.frame_samples.saturating_sub(self.buffer.len());
+        if needed == 0 {
+            let chunk: Vec<f32> = self.buffer.drain(..self.frame_samples).collect();
+            return (
+                Some(AudioFrame {
+                    samples: chunk,
+                    sample_rate_hz: self.sample_rate_hz,
+                }),
+                0,
+            );
+        }
+        let take = samples.len().min(needed);
+        self.buffer.extend_from_slice(&samples[..take]);
+        if self.buffer.len() >= self.frame_samples {
+            let chunk: Vec<f32> = self.buffer.drain(..self.frame_samples).collect();
+            (
+                Some(AudioFrame {
+                    samples: chunk,
+                    sample_rate_hz: self.sample_rate_hz,
+                }),
+                take,
+            )
+        } else {
+            (None, take)
+        }
+    }
+
     /// Flushes any remaining tail samples on hotkey release, returning `None` if empty.
     pub fn flush(&mut self) -> Option<AudioFrame> {
         if self.buffer.is_empty() {
@@ -179,13 +214,15 @@ pub trait AudioEnhancer {
     fn unload(&mut self) {}
 
     /// Denoises a single 16 kHz mono PCM frame upstream of VAD and ASR.
-    fn enhance(&mut self, frame: &AudioFrame) -> Result<AudioFrame, CoreError>;
+    ///
+    /// Returns `Cow::Borrowed(frame)` for zero-copy passthrough or `Cow::Owned` when modified.
+    fn enhance<'a>(&mut self, frame: &'a AudioFrame) -> Result<Cow<'a, AudioFrame>, CoreError>;
 
     /// Resets any streaming recurrent or STFT overlap-add caches between sessions.
     fn reset(&mut self);
 }
 
-/// Default zero-overhead enhancer that forwards frames unmodified.
+/// Default zero-overhead enhancer that borrows frames unmodified without allocating or copying PCM.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct PassthroughEnhancer;
 
@@ -194,8 +231,8 @@ impl AudioEnhancer for PassthroughEnhancer {
         "passthrough"
     }
 
-    fn enhance(&mut self, frame: &AudioFrame) -> Result<AudioFrame, CoreError> {
-        Ok(frame.clone())
+    fn enhance<'a>(&mut self, frame: &'a AudioFrame) -> Result<Cow<'a, AudioFrame>, CoreError> {
+        Ok(Cow::Borrowed(frame))
     }
 
     fn reset(&mut self) {}
@@ -217,6 +254,12 @@ pub trait VadEngine {
 
     /// Optionally releases resident weights after an idle period to preserve `<40 MB` idle RAM.
     fn unload(&mut self) {}
+
+    /// Returns `true` when the most recent [`Self::classify`] call reported `VadState::Speech`
+    /// solely due to hangover smoothing rather than active voiced energy/probability.
+    fn in_hangover(&self) -> bool {
+        false
+    }
 
     fn classify(&mut self, frame: &AudioFrame) -> VadState;
     fn reset(&mut self);
@@ -396,6 +439,7 @@ pub struct EnergyVad {
     rms_threshold: f32,
     hangover_frames: usize,
     remaining_hangover: usize,
+    last_was_hangover: bool,
 }
 
 impl EnergyVad {
@@ -410,6 +454,7 @@ impl EnergyVad {
             rms_threshold,
             hangover_frames,
             remaining_hangover: 0,
+            last_was_hangover: false,
         }
     }
 
@@ -426,20 +471,28 @@ impl Default for EnergyVad {
 }
 
 impl VadEngine for EnergyVad {
+    fn in_hangover(&self) -> bool {
+        self.last_was_hangover
+    }
+
     fn classify(&mut self, frame: &AudioFrame) -> VadState {
         if frame.rms_level() >= self.rms_threshold {
             self.remaining_hangover = self.hangover_frames;
+            self.last_was_hangover = false;
             VadState::Speech
         } else if self.remaining_hangover > 0 {
             self.remaining_hangover -= 1;
+            self.last_was_hangover = true;
             VadState::Speech
         } else {
+            self.last_was_hangover = false;
             VadState::Silence
         }
     }
 
     fn reset(&mut self) {
         self.remaining_hangover = 0;
+        self.last_was_hangover = false;
     }
 }
 
@@ -504,14 +557,19 @@ mod tests {
         };
 
         assert_eq!(vad.classify(&quiet), VadState::Silence);
+        assert!(!vad.in_hangover());
         assert_eq!(vad.classify(&loud), VadState::Speech);
+        assert!(!vad.in_hangover());
         assert_eq!(vad.classify(&quiet), VadState::Speech);
+        assert!(vad.in_hangover());
         assert_eq!(vad.classify(&quiet), VadState::Speech);
+        assert!(vad.in_hangover());
         assert_eq!(vad.classify(&quiet), VadState::Silence);
+        assert!(!vad.in_hangover());
     }
 
     #[test]
-    fn passthrough_enhancer_preserves_frame_verbatim() {
+    fn passthrough_enhancer_borrows_frame_without_cloning() {
         let mut enhancer = PassthroughEnhancer;
         assert_eq!(enhancer.id(), "passthrough");
         let frame = AudioFrame {
@@ -519,7 +577,8 @@ mod tests {
             sample_rate_hz: 16_000,
         };
         let out = enhancer.enhance(&frame).expect("passthrough succeeds");
-        assert_eq!(out, frame);
+        assert!(matches!(out, Cow::Borrowed(_)));
+        assert_eq!(out.as_ref(), &frame);
         enhancer.reset();
     }
 

@@ -164,7 +164,7 @@ final class LocalmocoAppState {
 
     // Models (mirrors `BUILTIN_MODELS` in `crates/localmoco-core/src/models.rs`)
     var selectedAsrModelID: String = "apple-speech-analyzer"
-    var selectedCleanupModelID: String = "s1-mini-q4"
+    var selectedCleanupModelID: String = "flowscribe-350m-q4"
     var keepCleanupWarm: Bool = true
 
     let asrModels: [ModelOption] = [
@@ -273,6 +273,32 @@ final class LocalmocoAppState {
             metrics: ModelMetrics(qualityScore: 3, speedScore: 5, qualityLabel: "9.0% WER", source: .reference)
         ),
         ModelOption(
+            id: "sensevoice-small",
+            name: "SenseVoice Small (EN + 中文)",
+            languageTag: .codeSwitching,
+            paramLabel: "234M",
+            sizeLabel: "240 MB",
+            ramMB: 966,
+            ramLabel: "966 MB",
+            runtimeLabel: "ONNX INT8",
+            latencyLabel: "42 ms",
+            licenseLabel: "MIT",
+            metrics: ModelMetrics(qualityScore: 5, speedScore: 5, qualityLabel: "10.5% WER", source: .measured)
+        ),
+        ModelOption(
+            id: "phonon-2.5-en",
+            name: "Phonon-2.5 English (High RAM)",
+            languageTag: .englishOnly,
+            paramLabel: "600M",
+            sizeLabel: "158 MB",
+            ramMB: 3761,
+            ramLabel: "3.76 GB",
+            runtimeLabel: "MLX",
+            latencyLabel: "48 ms",
+            licenseLabel: "CC-BY-4.0",
+            metrics: ModelMetrics(qualityScore: 5, speedScore: 5, qualityLabel: "9.7% WER", source: .measured)
+        ),
+        ModelOption(
             id: "qwen3-asr-streaming",
             name: "Qwen3-ASR 0.6B (High RAM)",
             languageTag: .codeSwitching,
@@ -288,6 +314,32 @@ final class LocalmocoAppState {
     ]
 
     let cleanupModels: [ModelOption] = [
+        ModelOption(
+            id: "flowscribe-350m-q4",
+            name: "FlowScribe 350M (Granite-4.0-H Q4)",
+            languageTag: .englishOnly,
+            paramLabel: "350M",
+            sizeLabel: "223 MB",
+            ramMB: 244,
+            ramLabel: "244 MB",
+            runtimeLabel: "Dictation LLM",
+            latencyLabel: "102 ms",
+            licenseLabel: "Apache-2.0",
+            metrics: ModelMetrics(qualityScore: 5, speedScore: 4, qualityLabel: "88% EN ZER", source: .measured)
+        ),
+        ModelOption(
+            id: "spokenly-cleanup-1",
+            name: "Spokenly Cleanup 1 (Qwen3 0.6B Q8)",
+            languageTag: .codeSwitching,
+            paramLabel: "600M",
+            sizeLabel: "639 MB",
+            ramMB: 341,
+            ramLabel: "341 MB",
+            runtimeLabel: "Dictation LLM",
+            latencyLabel: "69 ms",
+            licenseLabel: "Apache-2.0",
+            metrics: ModelMetrics(qualityScore: 5, speedScore: 5, qualityLabel: "75% ZH ZER", source: .measured)
+        ),
         ModelOption(
             id: "s1-mini-q4",
             name: "S1-mini by Superwhisper",

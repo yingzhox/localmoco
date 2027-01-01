@@ -1,0 +1,82 @@
+# Localmoco Local ASR & Cleanup LLM Benchmarks
+
+Apple Silicon benchmark results for Localmoco's candidate local Speech-to-Text (ASR) and specialized Dictation Cleanup LLM models, measured against our product targets: **`<500 MB` active RAM**, **`<400 ms p50` release-to-paste latency**, **`>=75%` Zero-Edit Rate (ZER)**, and **privacy by default**.
+
+## Environment & Methodology
+
+- **Hardware / OS:** Apple M4 Pro, 48 GB unified memory, macOS 26.6.2 (`25G83`).
+- **Runtimes (each model measured in an isolated subprocess):**
+  - **Cleanup LLMs:** `llama-cpp-python 0.3.38` compiled with Metal (`-DGGML_METAL=on`), `n_gpu_layers=-1`, `n_ctx=1024`, greedy decoding (`temperature=0.0`), warm KV prefix cache.
+  - **ASR:** `moonshine-voice 0.1.6` (streaming ONNX), `onnxruntime 1.32.0` (4 CPU threads), `sherpa-onnx 2.0.4` (4 CPU threads), `FluidAudio 0.18.8` (CoreML / ANE), `fermion-research 0.3.47` (Apple Silicon MLX), and native macOS 26 `SpeechAnalyzer`.
+  - **Baseline (`rules-only`):** `cargo run --release -p localmoco-bench` ([`crates/localmoco-bench/src/main.rs`](../crates/localmoco-bench/src/main.rs)).
+- **Memory metrics:** On macOS, Activity Monitor "Memory" tracks `phys_footprint` (dirty heap + Metal/CoreML GPU buffers), whereas `Peak RSS` (`ru_maxrss`) also includes clean file-backed `mmap` pages for GGUF/ONNX weights. Both are reported.
+- **20-case eval suite:** 4 cases each across `chat` (Slack casual), `email` (Mail formal + ITN), `code` (`camelCase`/`snake_case`/paths/CLI flags), `self-corr` (`"at 3, no wait, 4 pm"`, `"Tuesday actually Wednesday"`, `"HashMap scratch that BTreeMap"`), and `bilingual` (EN+中文 code-switching), including 2 question-guard anti-hallucination traps.
+- **Audio fixtures:** 11 clean 16 kHz mono WAVs synthesized via macOS `say` (`Samantha`, `Daniel`, `Tingting`), 4 noisy (~12 dB SNR pink noise) variants, and a 35.5-second continuous long-form monologue. Because synthetic TTS is cleaner than live microphone speech, published Open ASR Leaderboard / LibriSpeech figures are shown alongside local measurements.
+
+---
+
+## 1. Speech-to-Text (ASR) Comparison
+
+| Model ID | Source / Runtime | Download (MB) | `phys_footprint` (MB) | Peak RSS (MB) | TTFT p50 (ms) | Finish / Utt. p50 / p95 (ms) | RTF | Clean EN WER | Clean ZH-EN WER | Noisy 12 dB WER | 35.5 s Long-Form WER (ms / RTF) |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| **`moonshine-streaming-small-en`** | Measured (ONNX CPU) | 170 | **304** | **453** | 25.1 | **58.4 / 89.6** | **0.0187** | **12.5%** (6/8 exact) | — | — | — |
+| **`moonshine-streaming-tiny-en`** | Measured (`moonshine-voice`) | **45** | **190** | **259** | **13.0** | **33.0 / 34.5** | 0.0548 | **13.9%** (5/8 exact) | — | 24.3% | 39.8% (`7,594 ms`, 0.214) |
+| **`apple-speech-analyzer`** | Measured (macOS 26.6.2) | **0** | **~21** (app RSS) | **21** | 36.8 | **96.4 / 240.5** (119.5 warm) | 0.0308 | **14.6%** (5/8 exact) | — (romanizes ZH) | — | — |
+| **`sherpa-zipformer-bilingual-zh-en`** | Measured (`sherpa-onnx`) | 199 | **43** | 508 | 17.0 | **18.7 / 34.4** | 0.0341 | 26.7% | 30.1% | 45.1% | 22.4% (`922 ms`, 0.026) |
+| **`parakeet-realtime-eou-120m`** | Measured (`FluidAudio` ANE) | 220 CoreML (137 ONNX) | **281** | 640 | 76.7 | **6.8 / 8.3** | 0.0844 | 30.2% | — | — | — |
+| **`moonshine-v2-en-onnx`** | Measured (`moonshine-voice`) | 269 | 687 (`>500`) | 960 | 32.1 | 88.9 / 114.3 | 0.1424 | **8.3%** (6/8 exact) | — | — | — |
+| **`parakeet-redux-coreml`** | Measured (`FluidAudio`) | 214 CoreML (178 raw) | 874 (`>500`) | 2,525 | 61.3 | **61.3 / 67.8** | 0.0207 | **8.0%** (5/8 exact) | — | — | — |
+| **`sensevoice-small`** | Measured (`sherpa-onnx`) | 240 | 966 (`>500`) | 992 | — (offline) | **41.8 / 76.5** | **0.0131** | **11.1%** (6/8 exact) | **9.0%** (best!) | 22.2% | **15.3%** (`382 ms`, 0.011) |
+| **`phonon-2.5-en`** | Measured (`fermion` MLX) | **158** | 3,761 (`>500`) | 2,662 | — (offline) | **48.3 / 245.9** | **0.0161** | **9.7%** (6/8 exact) | — | **13.9%** (3/4 exact!) | **15.3%** (`233 ms`, 0.0066) |
+| **`phonon-2.5`** (25 EU langs) | Measured (`fermion` MLX) | **156** | 3,825 (`>500`) | 2,713 | — (offline) | **32.1 / 73.0** | **0.0111** | **9.7%** (6/8 exact) | — | **13.9%** (3/4 exact!) | **15.3%** (`255 ms`, 0.0072) |
+| `voxnexus-asr-en-24m` | Ref (HF `gated=auto`) | 27 | ~100 (est.) | — | — | ~75 (est.) | — | Ref: 9.0% Open ASR | — | — | — |
+
+### Key ASR Takeaways
+- **Best `<500 MB` English ASR:** `moonshine-streaming-small-en` (`12.5%` synth WER, `304 MB`, `58 ms`) and `moonshine-streaming-tiny-en` (`13.9%` WER, `190 MB`, `33 ms` tail, `45 MB` dl). Both beat `apple-speech-analyzer` (`14.6%` WER, `96 ms`, `0 MB` dl / `21 MB` app RSS) on this suite, while `apple-speech-analyzer` stays unbeatable on zero-download / minimal in-app RAM.
+- **CoreML & MLX RAM surprises:** `parakeet-redux-coreml` hit `ANECCompile() FAILED` on macOS 26.6.2 (`874 MB` `phys_footprint`, `2.5 GB` Peak RSS), and `phonon-2.5` unpacked into `3.76–3.83 GB` under Python MLX despite its `156–158 MB` download (though Phonon-2.5 led noisy audio at `13.9%` WER and ran 35.5 s audio at `152×` real-time).
+- **Bilingual (EN+中文) ASR:** `sensevoice-small` cut EN+中文 WER by **3.3×** vs `sherpa-zipformer-bilingual-zh-en` (`9.0%` vs `30.1%`) at `41.8 ms` p50, at the cost of `966 MB` `phys_footprint` and non-streaming utterance decoding.
+
+---
+
+## 2. Dictation Cleanup LLM Comparison (Apple M4 Pro, Metal)
+
+| Model ID (Prompt Mode) | Arch / License | Download (MB) | `phys_footprint` (MB) | Peak RSS (MB) | TTFT p50 (ms) | p50 / p95 (ms) | tok/s | ALL Exact / Norm ZER | EN Norm ZER / MC / No-Halluc | ZH-EN Exact / Norm ZER / MC | Avg WER |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`flowscribe-350m-q4`** (`flowscribe-native`) | Granite-4.0-H-350M (Mamba-2) · Apache-2.0 | **223** | **244** | **430** (`<500`!) | 28.8 | 101.5 / 129.1 | 181.3 | 25.0% / 70.0% | **87.5% / 100% / 100%** | 0.0% / 0.0% / 50% | 32.9% |
+| **`flowscribe-350m-q8`** (`flowscribe-native`) | Granite-4.0-H-350M (Mamba-2) · Apache-2.0 | 366 | **240** | 561 | 27.8 | 104.0 / 135.8 | 169.5 | 25.0% / 70.0% | **87.5% / 100% / 100%** | 0.0% / 0.0% / 25% | 45.9% |
+| **`spokenly-cleanup-1`** (`spokenly-native`) | Qwen3-0.6B-Base (Q8_0) · Apache-2.0 | 639 | **341** | 907 | **12.3** | **69.1 / 116.0** | 212.7 | **45.0% / 70.0%** | 68.8% / 93.8% / 87.5% | **75.0% / 75.0% / 100%** | **17.8%** |
+| **`s1-mini-q4`** (`semi-formal`) | Qwen3-0.6B (Q4_K_M) · Apache-2.0 (attr.) | 484 | 356 | 777 | 13.6 | **67.8 / 89.1** | 234.5 | 20.0% / 70.0% | **75.0% / 87.5% / 93.8%** | 0.0% / 50.0% / 75% | 30.5% |
+| **`s1-mini-q4`** (`native` mixed) | Qwen3-0.6B (Q4_K_M) · Apache-2.0 (attr.) | 484 | 359 | 780 | 14.1 | **64.6 / 92.3** | 236.1 | **55.0%** / 65.0% | 62.5% / 93.8% / 75.0% | **75.0% / 75.0% / 100%** | **16.7%** |
+| **`openvoice-cleanup-0.6b`** (`plain`) | Qwen3-0.6B (Q8_0) · Apache-2.0 | 639 | 358 | 924 | 13.6 | 80.9 / 104.5 | 190.4 | 20.0% / 65.0% | **81.2% / 93.8% / 100%** | 0.0% / 0.0% / 50% | 37.9% |
+| `qwen3-0.6b-q4` (`plain`, un-finetuned) | Qwen3-0.6B (Q4_K_M) · Apache-2.0 | 397 | 355 | 693 | 14.1 | 62.9 / 82.8 | 226.8 | 20.0% / 45.0% | 43.8% / 81.2% / 68.8% | 50.0% / 50.0% / 75% | 37.5% |
+| `lfm2-700m-q4` (`plain`, un-finetuned) | LFM2-700M (Q4_K_M) · LFM Open | 469 | **204** | 614 | 32.4 | 99.8 / 442.0 | **287.7** | 5.0% / 5.0% | 6.2% / 50.0% / 37.5% | 0.0% / 0.0% / 0% | 235.2% |
+| **`rules-only`** (Rust release) | Deterministic · Apache-2.0 | **0** | **0** | — | 0.01 | **0.01 / 0.03** | — | 40.0% / 65.0% | — (100% no-halluc) | 50.0% exact | 28.7% |
+
+### Key Cleanup Takeaways & Prompt Requirements
+- **Specialized dictation fine-tunes demolish raw sub-1B base models** (`87.5%` / `81.2%` / `75.0%` EN norm ZER vs `43.8%` for base `qwen3-0.6b-q4` and `6.2%` for base `lfm2-700m-q4`).
+- **Model-specific prompt adapters are mandatory:** Sending `build_cleanup_prompt()`'s `App: ... | Tone: ...` headers caused `openvoice-cleanup` and `lfm2` to echo headers (`0%` ZER), and `s1-mini-q4` requires `<|im_start|>assistant\n<think>\n\n</think>\n\n` (`enable_thinking=False`) plus its exact `[Styling:] [Structure:] [Context:]` control line.
+- **`FlowScribe-350M-Q4_K_M`** is the top `<500 MB` English cleaner (`223 MB` dl, `244 MB` `phys_footprint`, `87.5%` EN norm ZER, native `<vocab=...>` support). **`Spokenly Cleanup 1`** is the top EN+中文 cleaner (`75.0%` ZH-EN exact ZER, the only model to resolve the Chinese self-correction).
+
+---
+
+## 3. Chained End-to-End (`ASR → Cleanup LLM`) Evaluation
+
+Real raw ASR hypotheses piped directly into the cleanup LLMs and scored against final intended text:
+
+| Chained Stack | Scope | Combined `phys_footprint` | Est. Release → Paste p50 | Raw ASR WER | **E2E Final WER** | **E2E Norm ZER** | Verdict |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | :--- |
+| **`moonshine-streaming-tiny-en` → `flowscribe-350m-q4`** | EN (8) | **434 MB** (`<500`!) | **~150 ms** (`<400`!) | 37.4% | **16.1%** (−57%) | **75.0%** (`>=75%`!) | **Passes all 3 targets combined** (`268 MB` dl, MIT + Apache-2.0) |
+| **`moonshine-streaming-small-en` → `flowscribe-350m-q4`** | EN (8) | 548 MB | **~175 ms** | 36.5% | **13.2%** (−64%) | **75.0%** | Best cross-platform EN quality/size balance |
+| **`phonon-2.5-en` → `flowscribe-350m-q4`** | EN (8) | 4,005 MB (MLX) | **~165 ms** | 32.4% | **11.1%** (−66%) | **87.5%** (7/8!) | Highest EN accuracy & noise robustness (high RAM) |
+| **`sensevoice-small` → `spokenly-cleanup-1`** | EN+中文 (11) | 1,307 MB | **~126 ms** | 26.5% | **12.1%** (−54%) | **54.5%** | Best EN+中文 accuracy (high RAM) |
+| **`sherpa-zipformer-bilingual-zh-en` → `spokenly-cleanup-1`** | EN+中文 (11) | **384 MB** (`<500`!) | **~103 ms** | 46.8% | 35.1% (−25%) | 27.3% | Passes `<500 MB` combined for EN+中文 |
+
+---
+
+## Reproducing the Built-In Harness
+
+```bash
+cargo run --release -p localmoco-bench            # 20-case rules-only baseline
+cargo run --release -p localmoco-bench -- --json  # machine-readable summary
+cargo run --release -p localmoco-bench -- --catalog
+```

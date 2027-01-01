@@ -176,6 +176,10 @@ impl ModelDescriptor {
 
 const ZH_EN_LANGS: &[&str] = &["zh", "en"];
 
+const SENSEVOICE_LANGS: &[&str] = &["zh", "en", "ja", "ko", "yue"];
+
+const SPOKENLY_LANGS: &[&str] = &["en", "zh", "de", "es", "fr", "ru", "ja"];
+
 const PARAKEET_EU_LANGS: &[&str] = &[
     "en", "de", "es", "fr", "it", "pt", "nl", "pl", "sv", "da", "fi", "no", "cs", "ro", "hu", "el",
     "bg", "hr", "sk", "sl", "lt", "lv", "et", "ru", "uk",
@@ -387,6 +391,76 @@ const BUILTIN_MODELS: &[ModelDescriptor] = &[
     },
     // --- High-RAM / Optional ASR ---
     ModelDescriptor {
+        id: "sensevoice-small",
+        display_name: "SenseVoice Small (EN + 中文 + CJK)",
+        kind: ModelKind::Asr,
+        runtime: ModelRuntime::OnnxOrt,
+        language_capability: LanguageCapability::CodeSwitching {
+            languages: SENSEVOICE_LANGS,
+        },
+        supports_streaming: false,
+        param_count_millions: 234,
+        // Verified sherpa-onnx INT8 ONNX bundle (228.5 MiB / 239.6 MB).
+        download_size_mb: 240,
+        // Measured Apple M4 Pro phys_footprint (Peak RSS: 992 MB).
+        active_ram_mb: 966,
+        typical_latency_ms: 42,
+        license: "MIT",
+        sha256: None,
+        metrics: Some(ModelMetrics {
+            quality_score: 5,
+            speed_score: 5,
+            quality_label: "10.5% WER",
+            source: MetricSource::Measured,
+        }),
+    },
+    ModelDescriptor {
+        id: "phonon-2.5-en",
+        display_name: "Phonon-2.5 English (MLX)",
+        kind: ModelKind::Asr,
+        runtime: ModelRuntime::MlxSwift,
+        language_capability: LanguageCapability::EnglishOnly,
+        supports_streaming: false,
+        param_count_millions: 600,
+        // Verified FermionResearch/Phonon-2.5-English archive (156.1 MiB / 158 MB).
+        download_size_mb: 158,
+        // Measured Apple M4 Pro fermion-research[mlx] phys_footprint (Peak RSS: 2662 MB).
+        active_ram_mb: 3761,
+        typical_latency_ms: 48,
+        license: "CC-BY-4.0",
+        sha256: None,
+        metrics: Some(ModelMetrics {
+            quality_score: 5,
+            speed_score: 5,
+            quality_label: "9.7% WER",
+            source: MetricSource::Measured,
+        }),
+    },
+    ModelDescriptor {
+        id: "phonon-2.5",
+        display_name: "Phonon-2.5 (25 EU Langs, MLX)",
+        kind: ModelKind::Asr,
+        runtime: ModelRuntime::MlxSwift,
+        language_capability: LanguageCapability::Multilingual {
+            languages: PARAKEET_EU_LANGS,
+        },
+        supports_streaming: false,
+        param_count_millions: 600,
+        // Verified FermionResearch/Phonon-2.5 archive (155.1 MiB / 156 MB).
+        download_size_mb: 156,
+        // Measured Apple M4 Pro fermion-research[mlx] phys_footprint (Peak RSS: 2713 MB).
+        active_ram_mb: 3825,
+        typical_latency_ms: 32,
+        license: "CC-BY-4.0",
+        sha256: None,
+        metrics: Some(ModelMetrics {
+            quality_score: 5,
+            speed_score: 5,
+            quality_label: "9.7% WER",
+            source: MetricSource::Measured,
+        }),
+    },
+    ModelDescriptor {
         id: "qwen3-asr-streaming",
         display_name: "Qwen3-ASR 0.6B Streaming",
         kind: ModelKind::Asr,
@@ -419,6 +493,52 @@ const BUILTIN_MODELS: &[ModelDescriptor] = &[
         metrics: None,
     },
     // --- Local Cleanup LLMs (Specialized Dictation Cleaners + General Sub-1B) ---
+    ModelDescriptor {
+        id: "flowscribe-350m-q4",
+        display_name: "FlowScribe 350M (Granite-4.0-H Q4)",
+        kind: ModelKind::CleanupLlm,
+        runtime: ModelRuntime::LlamaCpp,
+        language_capability: LanguageCapability::EnglishOnly,
+        supports_streaming: false,
+        param_count_millions: 350,
+        // Verified Abdullahu5mani/FlowScribe-350M-GGUF Q4_K_M (212.3 MiB / 222.7 MB).
+        download_size_mb: 223,
+        // Measured Apple M4 Pro Metal phys_footprint (Peak RSS: 430 MB).
+        active_ram_mb: 244,
+        typical_latency_ms: 102,
+        license: "Apache-2.0",
+        sha256: None,
+        metrics: Some(ModelMetrics {
+            quality_score: 5,
+            speed_score: 4,
+            quality_label: "88% EN ZER",
+            source: MetricSource::Measured,
+        }),
+    },
+    ModelDescriptor {
+        id: "spokenly-cleanup-1",
+        display_name: "Spokenly Cleanup 1 (Qwen3 0.6B Q8)",
+        kind: ModelKind::CleanupLlm,
+        runtime: ModelRuntime::LlamaCpp,
+        language_capability: LanguageCapability::CodeSwitching {
+            languages: SPOKENLY_LANGS,
+        },
+        supports_streaming: false,
+        param_count_millions: 600,
+        // Verified spokenly/cleanup-1-gguf Q8_0 (609.8 MiB / 639.4 MB).
+        download_size_mb: 639,
+        // Measured Apple M4 Pro Metal phys_footprint (Peak RSS: 907 MB incl. mmap).
+        active_ram_mb: 341,
+        typical_latency_ms: 69,
+        license: "Apache-2.0",
+        sha256: None,
+        metrics: Some(ModelMetrics {
+            quality_score: 5,
+            speed_score: 5,
+            quality_label: "75% ZH ZER",
+            source: MetricSource::Measured,
+        }),
+    },
     ModelDescriptor {
         id: "openvoice-cleanup-0.6b",
         display_name: "OpenVoice Cleanup (Qwen3 0.6B Q8)",

@@ -174,38 +174,38 @@ final class LocalmocoAppState {
             languageTag: .englishOnly,
             paramLabel: "OS",
             sizeLabel: "0 MB",
-            ramMB: 0,
-            ramLabel: "OS RAM",
+            ramMB: 21,
+            ramLabel: "21 MB",
             runtimeLabel: "Apple Silicon",
-            latencyLabel: "~128 ms",
+            latencyLabel: "96 ms",
             licenseLabel: "Apple OS",
-            metrics: ModelMetrics(qualityScore: 5, speedScore: 4, qualityLabel: "2.1% WER", source: .reference)
+            metrics: ModelMetrics(qualityScore: 4, speedScore: 4, qualityLabel: "14.6% WER", source: .measured)
         ),
         ModelOption(
             id: "parakeet-redux-coreml",
             name: "Parakeet-Redux 0.6B",
             languageTag: .euMultilingual,
             paramLabel: "600M",
-            sizeLabel: "178 MB",
-            ramMB: 240,
-            ramLabel: "240 MB",
+            sizeLabel: "214 MB",
+            ramMB: 874,
+            ramLabel: "874 MB",
             runtimeLabel: "CoreML / ANE",
-            latencyLabel: "~95 ms",
+            latencyLabel: "61 ms",
             licenseLabel: "CC-BY-4.0",
-            metrics: ModelMetrics(qualityScore: 4, speedScore: 4, qualityLabel: "6.6% WER", source: .reference)
+            metrics: ModelMetrics(qualityScore: 5, speedScore: 5, qualityLabel: "8.0% WER", source: .measured)
         ),
         ModelOption(
             id: "moonshine-streaming-tiny-en",
             name: "Moonshine Streaming Tiny",
             languageTag: .englishOnly,
             paramLabel: "34M",
-            sizeLabel: "48 MB",
-            ramMB: 130,
-            ramLabel: "130 MB",
+            sizeLabel: "45 MB",
+            ramMB: 190,
+            ramLabel: "190 MB",
             runtimeLabel: "ONNX INT8",
-            latencyLabel: "~65 ms",
+            latencyLabel: "33 ms",
             licenseLabel: "MIT",
-            metrics: ModelMetrics(qualityScore: 3, speedScore: 5, qualityLabel: "4.5% WER", source: .reference)
+            metrics: ModelMetrics(qualityScore: 4, speedScore: 5, qualityLabel: "13.9% WER", source: .measured)
         ),
         ModelOption(
             id: "moonshine-streaming-small-en",
@@ -225,13 +225,13 @@ final class LocalmocoAppState {
             name: "Moonshine v2 Medium",
             languageTag: .englishOnly,
             paramLabel: "245M",
-            sizeLabel: "245 MB",
-            ramMB: 480,
-            ramLabel: "480 MB",
+            sizeLabel: "269 MB",
+            ramMB: 687,
+            ramLabel: "687 MB",
             runtimeLabel: "ONNX INT8",
-            latencyLabel: "~115 ms",
+            latencyLabel: "89 ms",
             licenseLabel: "MIT",
-            metrics: ModelMetrics(qualityScore: 5, speedScore: 4, qualityLabel: "2.1% WER", source: .reference)
+            metrics: ModelMetrics(qualityScore: 5, speedScore: 4, qualityLabel: "8.3% WER", source: .measured)
         ),
         ModelOption(
             id: "sherpa-zipformer-bilingual-zh-en",
@@ -251,13 +251,13 @@ final class LocalmocoAppState {
             name: "Parakeet Realtime EOU",
             languageTag: .englishOnly,
             paramLabel: "120M",
-            sizeLabel: "137 MB",
-            ramMB: 340,
-            ramLabel: "340 MB",
-            runtimeLabel: "ONNX INT8",
-            latencyLabel: "~90 ms",
+            sizeLabel: "220 MB",
+            ramMB: 281,
+            ramLabel: "281 MB",
+            runtimeLabel: "CoreML / ANE",
+            latencyLabel: "7 ms",
             licenseLabel: "NVIDIA Open",
-            metrics: ModelMetrics(qualityScore: 4, speedScore: 4, qualityLabel: "9.3% WER", source: .reference)
+            metrics: ModelMetrics(qualityScore: 2, speedScore: 5, qualityLabel: "30.2% WER", source: .measured)
         ),
         ModelOption(
             id: "voxnexus-asr-en-24m",

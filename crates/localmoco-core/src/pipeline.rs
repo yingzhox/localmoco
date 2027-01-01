@@ -1,0 +1,310 @@
+use crate::audio::{AudioFormat, AudioFrame};
+use crate::context::{ActiveAppContext, PrivacyPolicy};
+use crate::engine::{
+    CleanupEngine, CleanupRequest, CleanupRoute, TranscriptChunk, TranscriptionEngine,
+};
+use crate::error::CoreError;
+
+/// Lifecycle state of a push-to-talk or toggle dictation session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionState {
+    Idle,
+    Recording,
+    Finalizing,
+}
+
+impl SessionState {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "Idle",
+            Self::Recording => "Recording",
+            Self::Finalizing => "Finalizing",
+        }
+    }
+}
+
+/// Final output returned to the native shell for cursor injection.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DictationOutput {
+    pub raw_text: String,
+    pub cleaned_text: String,
+    pub confidence: f32,
+    pub cleanup_route: CleanupRoute,
+    pub audio_duration_ms: u64,
+}
+
+/// Platform-agnostic dictation session orchestrator.
+#[derive(Debug)]
+pub struct DictationSession<T, C> {
+    asr: T,
+    cleanup: C,
+    format: AudioFormat,
+    privacy: PrivacyPolicy,
+    state: SessionState,
+    active_context: ActiveAppContext,
+    recorded_ms: u64,
+}
+
+impl<T, C> DictationSession<T, C>
+where
+    T: TranscriptionEngine,
+    C: CleanupEngine,
+{
+    #[must_use]
+    pub fn new(asr: T, cleanup: C, privacy: PrivacyPolicy) -> Self {
+        Self {
+            asr,
+            cleanup,
+            format: AudioFormat::asr_default(),
+            privacy,
+            state: SessionState::Idle,
+            active_context: ActiveAppContext::default(),
+            recorded_ms: 0,
+        }
+    }
+
+    #[must_use]
+    pub const fn state(&self) -> SessionState {
+        self.state
+    }
+
+    #[must_use]
+    pub const fn expected_format(&self) -> AudioFormat {
+        self.format
+    }
+
+    /// Transitions `Idle -> Recording` on hotkey press.
+    pub fn start(&mut self, context: ActiveAppContext) -> Result<(), CoreError> {
+        if self.state != SessionState::Idle {
+            return Err(CoreError::InvalidTransition {
+                from: self.state.as_str(),
+                action: "start",
+            });
+        }
+        self.asr.reset();
+        self.active_context = context;
+        self.recorded_ms = 0;
+        self.state = SessionState::Recording;
+        Ok(())
+    }
+
+    /// Feeds live PCM audio while recording and returns any streaming partial transcript.
+    pub fn push_audio(&mut self, frame: &AudioFrame) -> Result<Option<TranscriptChunk>, CoreError> {
+        if self.state != SessionState::Recording {
+            return Err(CoreError::InvalidTransition {
+                from: self.state.as_str(),
+                action: "push_audio",
+            });
+        }
+        if frame.sample_rate_hz != self.format.sample_rate_hz {
+            return Err(CoreError::UnsupportedAudioFormat {
+                expected_hz: self.format.sample_rate_hz,
+                actual_hz: frame.sample_rate_hz,
+            });
+        }
+        self.recorded_ms = self.recorded_ms.saturating_add(frame.duration_ms());
+        self.asr.push_audio(frame)
+    }
+
+    /// Transitions `Recording -> Finalizing -> Idle` on hotkey release.
+    pub fn finish(&mut self) -> Result<DictationOutput, CoreError> {
+        if self.state != SessionState::Recording {
+            return Err(CoreError::InvalidTransition {
+                from: self.state.as_str(),
+                action: "finish",
+            });
+        }
+        self.state = SessionState::Finalizing;
+
+        let finalize_result = self.asr.finalize();
+        let raw_chunk = match finalize_result {
+            Ok(chunk) => chunk,
+            Err(err) => {
+                self.state = SessionState::Idle;
+                return Err(err);
+            }
+        };
+
+        let route = if self
+            .privacy
+            .should_escalate_to_cloud(&self.active_context.app_id, raw_chunk.confidence)
+        {
+            CleanupRoute::CloudBoost
+        } else {
+            CleanupRoute::Local
+        };
+
+        let request = CleanupRequest {
+            raw_text: &raw_chunk.text,
+            confidence: raw_chunk.confidence,
+            context: &self.active_context,
+            route,
+        };
+
+        let cleaned_result = self.cleanup.clean(&request);
+        self.state = SessionState::Idle;
+        let cleaned_text = cleaned_result?;
+
+        Ok(DictationOutput {
+            raw_text: raw_chunk.text,
+            cleaned_text,
+            confidence: raw_chunk.confidence,
+            cleanup_route: route,
+            audio_duration_ms: self.recorded_ms,
+        })
+    }
+
+    /// Cancels an active dictation and discards buffered audio.
+    pub fn cancel(&mut self) {
+        self.asr.reset();
+        self.recorded_ms = 0;
+        self.state = SessionState::Idle;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::NoopCleanupEngine;
+
+    #[derive(Debug)]
+    struct StubAsr {
+        frames_seen: usize,
+        final_text: String,
+        confidence: f32,
+    }
+
+    impl TranscriptionEngine for StubAsr {
+        fn id(&self) -> &'static str {
+            "stub-asr"
+        }
+
+        fn push_audio(
+            &mut self,
+            _frame: &AudioFrame,
+        ) -> Result<Option<TranscriptChunk>, CoreError> {
+            self.frames_seen += 1;
+            Ok(Some(TranscriptChunk {
+                text: format!("partial-{}", self.frames_seen),
+                confidence: self.confidence,
+                is_final: false,
+            }))
+        }
+
+        fn finalize(&mut self) -> Result<TranscriptChunk, CoreError> {
+            Ok(TranscriptChunk {
+                text: self.final_text.clone(),
+                confidence: self.confidence,
+                is_final: true,
+            })
+        }
+
+        fn reset(&mut self) {
+            self.frames_seen = 0;
+        }
+    }
+
+    #[test]
+    fn records_streams_and_finalizes_locally_by_default() {
+        let asr = StubAsr {
+            frames_seen: 0,
+            final_text: "  hello from localmoco  ".to_string(),
+            confidence: 0.60,
+        };
+        let mut session = DictationSession::new(asr, NoopCleanupEngine, PrivacyPolicy::default());
+
+        assert_eq!(session.state(), SessionState::Idle);
+        session
+            .start(ActiveAppContext {
+                app_id: "com.tinyspeck.slackmacgap".to_string(),
+                app_name: "Slack".to_string(),
+                ..ActiveAppContext::default()
+            })
+            .expect("start succeeds");
+
+        let frame = AudioFrame {
+            samples: vec![0.1; 1_600], // 100ms @ 16kHz
+            sample_rate_hz: 16_000,
+        };
+        let partial = session
+            .push_audio(&frame)
+            .expect("push succeeds")
+            .expect("partial emitted");
+        assert!(!partial.is_final);
+
+        let output = session.finish().expect("finish succeeds");
+        assert_eq!(session.state(), SessionState::Idle);
+        assert_eq!(output.cleaned_text, "hello from localmoco");
+        assert_eq!(output.cleanup_route, CleanupRoute::Local);
+        assert_eq!(output.audio_duration_ms, 100);
+    }
+
+    #[test]
+    fn confidence_gated_cloud_boost_respects_blocked_apps() {
+        let policy = PrivacyPolicy {
+            allow_cloud_boost: true,
+            cloud_escalation_threshold: 0.80,
+            ..PrivacyPolicy::default()
+        };
+
+        // Blocked app stays local even when confidence is low.
+        let asr_blocked = StubAsr {
+            frames_seen: 0,
+            final_text: "secret terminal command".to_string(),
+            confidence: 0.50,
+        };
+        let mut session = DictationSession::new(asr_blocked, NoopCleanupEngine, policy.clone());
+        session
+            .start(ActiveAppContext {
+                app_id: "com.mitchellh.ghostty".to_string(),
+                app_name: "Ghostty".to_string(),
+                ..ActiveAppContext::default()
+            })
+            .expect("start succeeds");
+        let out_blocked = session.finish().expect("finish succeeds");
+        assert_eq!(out_blocked.cleanup_route, CleanupRoute::Local);
+
+        // Non-blocked app with low confidence escalates to CloudBoost.
+        let asr_allowed = StubAsr {
+            frames_seen: 0,
+            final_text: "draft email".to_string(),
+            confidence: 0.50,
+        };
+        let mut session_allowed = DictationSession::new(asr_allowed, NoopCleanupEngine, policy);
+        session_allowed
+            .start(ActiveAppContext {
+                app_id: "com.apple.mail".to_string(),
+                app_name: "Mail".to_string(),
+                ..ActiveAppContext::default()
+            })
+            .expect("start succeeds");
+        let out_allowed = session_allowed.finish().expect("finish succeeds");
+        assert_eq!(out_allowed.cleanup_route, CleanupRoute::CloudBoost);
+    }
+
+    #[test]
+    fn rejects_wrong_sample_rate() {
+        let asr = StubAsr {
+            frames_seen: 0,
+            final_text: String::new(),
+            confidence: 0.99,
+        };
+        let mut session = DictationSession::new(asr, NoopCleanupEngine, PrivacyPolicy::default());
+        session
+            .start(ActiveAppContext::default())
+            .expect("start succeeds");
+
+        let bad_frame = AudioFrame {
+            samples: vec![0.0; 480],
+            sample_rate_hz: 48_000,
+        };
+        let err = session.push_audio(&bad_frame).unwrap_err();
+        assert_eq!(
+            err,
+            CoreError::UnsupportedAudioFormat {
+                expected_hz: 16_000,
+                actual_hz: 48_000,
+            }
+        );
+    }
+}

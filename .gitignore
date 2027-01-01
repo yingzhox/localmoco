@@ -1,0 +1,26 @@
+# Rust
+/target
+Cargo.lock
+
+# macOS / Xcode / Swift
+.DS_Store
+apps/macos/.build
+apps/macos/.swiftpm
+*.xcodeproj/xcuserdata/
+*.xcworkspace/xcuserdata/
+DerivedData/
+
+# Windows
+apps/windows/bin/
+apps/windows/obj/
+
+# Models & local runtime cache
+/models/
+*.bin
+*.gguf
+*.onnx
+*.mlmodelc
+
+# Environment
+.env
+.env.local

@@ -4,7 +4,8 @@ import SwiftUI
 /// Native dark-mode Settings window following the Zen-Whisper + Brushed Steel + Liquid Glass design.
 struct SettingsView: View {
     @Bindable var appState: LocalmocoAppState
-    @State private var selectedTab: SettingsTab = .general
+    let permissions: PermissionsManager
+    let onRetryHotkey: () -> Void
     @State private var newVocabTerm: String = ""
 
     var body: some View {
@@ -16,7 +17,7 @@ struct SettingsView: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
-                    content(for: selectedTab, palette: palette)
+                    content(for: appState.selectedSettingsTab, palette: palette)
                 }
                 .frame(maxWidth: 520, alignment: .leading)
                 .padding(.horizontal, 28)
@@ -34,9 +35,9 @@ struct SettingsView: View {
     private func sidebar(palette: FinishPalette) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             ForEach(SettingsTab.allCases) { tab in
-                let isSelected = selectedTab == tab
+                let isSelected = appState.selectedSettingsTab == tab
                 Button {
-                    selectedTab = tab
+                    appState.selectedSettingsTab = tab
                 } label: {
                     Text(tab.rawValue)
                         .font(.system(size: 13, weight: isSelected ? .medium : .regular))
@@ -455,6 +456,50 @@ struct SettingsView: View {
 
             VStack(spacing: 0) {
                 HStack {
+                    Text("macOS Permissions")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(palette.textPrimary)
+                    Spacer()
+                    Button("Refresh") {
+                        permissions.refresh()
+                        onRetryHotkey()
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(palette.textSecondary)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+
+                permissionRow(
+                    "Microphone",
+                    detail: "16 kHz local audio capture",
+                    status: permissions.microphone,
+                    palette: palette,
+                    action: { permissions.requestMicrophone() }
+                )
+                permissionRow(
+                    "Accessibility",
+                    detail: "Active-app context & text insertion",
+                    status: permissions.accessibility,
+                    palette: palette,
+                    action: { permissions.requestAccessibility() }
+                )
+                permissionRow(
+                    "Input Monitoring",
+                    detail: "Global Right ⌘ Push-to-Talk",
+                    status: permissions.inputMonitoring,
+                    palette: palette,
+                    action: {
+                        permissions.requestInputMonitoring()
+                        onRetryHotkey()
+                    }
+                )
+            }
+            .settingsCard(palette: palette)
+
+            VStack(spacing: 0) {
+                HStack {
                     Text("Never-Cloud App Blocklist")
                         .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(palette.textPrimary)
@@ -551,8 +596,11 @@ struct SettingsView: View {
                             NSPasteboard.general.setString(item.cleanedText, forType: .string)
                         } label: {
                             VStack(alignment: .leading, spacing: 6) {
-                                HStack {
-                                    Text("\(item.appName) · \(item.timestampLabel)")
+                                HStack(spacing: 4) {
+                                    Text("\(item.appName) ·")
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(palette.textMuted)
+                                    Text(item.timestamp, style: .relative)
                                         .font(.system(size: 11.5))
                                         .foregroundStyle(palette.textMuted)
                                     Spacer()
@@ -689,6 +737,39 @@ struct SettingsView: View {
                     .fill(palette.accentFill)
                     .frame(width: 8, height: 8)
             }
+        }
+    }
+
+    private func permissionRow(
+        _ title: String,
+        detail: String,
+        status: PermissionStatus,
+        palette: FinishPalette,
+        action: @escaping () -> Void
+    ) -> some View {
+        VStack(spacing: 0) {
+            Divider().overlay(palette.hairlineBorder)
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.system(size: 13))
+                        .foregroundStyle(palette.textPrimary)
+                    Text(detail)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(palette.textMuted)
+                }
+                Spacer()
+                if status == .granted {
+                    Text("Granted")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(palette.statusVerified)
+                } else {
+                    Button("Grant", action: action)
+                        .controlSize(.small)
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 9)
         }
     }
 

@@ -8,6 +8,7 @@ enum DictationHUDState: Equatable, Sendable {
     case listening(elapsedSeconds: Double, appName: String)
     case streaming(partialText: String, appName: String)
     case finalizing
+    case captured(appName: String, latencyMs: Int)
     case inserted(appName: String, latencyMs: Int)
     case privacyLocked(appName: String)
 }
@@ -99,7 +100,7 @@ struct BlockedAppItem: Identifiable, Sendable {
 struct TranscriptHistoryItem: Identifiable, Sendable {
     let id: UUID
     let appName: String
-    let timestampLabel: String
+    let timestamp: Date
     let latencyMs: Int
     let rawText: String
     let cleanedText: String
@@ -113,8 +114,10 @@ struct TranscriptHistoryItem: Identifiable, Sendable {
 final class LocalmocoAppState {
     // Visual theme & HUD
     var finish: SteelFinish = .brushedSteel
+    var selectedSettingsTab: SettingsTab = .general
     var hudState: DictationHUDState = .idle
     var isHUDVisible: Bool = false
+    var isHotkeyActive: Bool = false
     var liveAmplitude: Double = 0.0
 
     // General
@@ -127,9 +130,8 @@ final class LocalmocoAppState {
 
     // Voice & Audio
     var selectedMicrophone: String = "System Default Microphone"
-    let availableMicrophones: [String] = [
+    var availableMicrophones: [String] = [
         "System Default Microphone",
-        "MacBook Pro Microphone",
     ]
     var languageMode: LanguageModeOption = .english
     var showAdvancedAudio: Bool = false
@@ -236,5 +238,25 @@ final class LocalmocoAppState {
 
     func removeVocabularyTerm(_ term: String) {
         customVocabulary.removeAll { $0 == term }
+    }
+
+    func isAppBlocked(bundleID: String) -> Bool {
+        guard !bundleID.isEmpty else { return false }
+        return blockedApps.contains { $0.id.caseInsensitiveCompare(bundleID) == .orderedSame }
+    }
+
+    func recordHistory(appName: String, latencyMs: Int, rawText: String, cleanedText: String) {
+        let item = TranscriptHistoryItem(
+            id: UUID(),
+            appName: appName,
+            timestamp: Date(),
+            latencyMs: latencyMs,
+            rawText: rawText,
+            cleanedText: cleanedText
+        )
+        history.insert(item, at: 0)
+        if history.count > 50 {
+            history.removeLast(history.count - 50)
+        }
     }
 }

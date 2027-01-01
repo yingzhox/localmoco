@@ -12,23 +12,35 @@ struct LocalmocoApp: App {
 
     var body: some Scene {
         MenuBarExtra("Localmoco", systemImage: "waveform") {
-            Text("Localmoco · \(appDelegate.appState.privacyStatusLabel)")
+            let coordinator = appDelegate.coordinator
+            let appState = coordinator.appState
+
+            Text("Localmoco · \(appState.privacyStatusLabel)")
                 .font(.caption)
+
+            if appState.isHotkeyActive {
+                Text("Push-to-Talk: Hold \(appState.pushToTalkLabel)")
+                    .font(.caption)
+            } else {
+                Button("Enable Global Hotkey Permissions…") {
+                    openSettings(tab: .privacy)
+                }
+            }
 
             Divider()
 
             Button("Toggle Dictation HUD") {
-                appDelegate.toggleHUD()
+                coordinator.toggleHUD()
             }
             .keyboardShortcut("d")
 
             #if DEBUG
             Menu("Preview HUD State") {
                 Button("Listening") {
-                    appDelegate.previewHUDState(.listening(elapsedSeconds: 2.4, appName: "Cursor"), amplitude: 0.68)
+                    coordinator.previewHUDState(.listening(elapsedSeconds: 2.4, appName: "Cursor"), amplitude: 0.68)
                 }
                 Button("Streaming + Context") {
-                    appDelegate.previewHUDState(
+                    coordinator.previewHUDState(
                         .streaming(
                             partialText: "Let's ship the local audio pipeline before Friday…",
                             appName: "Cursor"
@@ -37,13 +49,13 @@ struct LocalmocoApp: App {
                     )
                 }
                 Button("Refining Locally") {
-                    appDelegate.previewHUDState(.finalizing, amplitude: 0.25)
+                    coordinator.previewHUDState(.finalizing, amplitude: 0.25)
                 }
                 Button("Inserted Confirmation") {
-                    appDelegate.previewHUDState(.inserted(appName: "Cursor", latencyMs: 268), amplitude: 0.0, autoDismiss: 1.1)
+                    coordinator.previewHUDState(.inserted(appName: "Cursor", latencyMs: 268), amplitude: 0.0, autoDismiss: 1.1)
                 }
                 Button("Privacy-Locked (Ghostty)") {
-                    appDelegate.previewHUDState(.privacyLocked(appName: "Ghostty"), amplitude: 0.60)
+                    coordinator.previewHUDState(.privacyLocked(appName: "Ghostty"), amplitude: 0.60)
                 }
             }
             #endif
@@ -51,8 +63,7 @@ struct LocalmocoApp: App {
             Divider()
 
             Button("Settings…") {
-                openWindow(id: WindowID.settings)
-                NSApp.activate(ignoringOtherApps: true)
+                openSettings()
             }
             .keyboardShortcut(",")
 
@@ -63,46 +74,44 @@ struct LocalmocoApp: App {
         }
 
         Window("Localmoco Settings", id: WindowID.settings) {
-            SettingsView(appState: appDelegate.appState)
+            SettingsView(
+                appState: appDelegate.coordinator.appState,
+                permissions: appDelegate.coordinator.permissions,
+                onRetryHotkey: {
+                    _ = appDelegate.coordinator.startHotkeyMonitoring()
+                }
+            )
         }
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 780, height: 520)
+    }
+
+    private func openSettings(tab: SettingsTab? = nil) {
+        if let tab {
+            appDelegate.coordinator.appState.selectedSettingsTab = tab
+        }
+        openWindow(id: WindowID.settings)
+        NSApp.activate(ignoringOtherApps: true)
     }
 }
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    let appState = LocalmocoAppState()
-    private var hudPanel: FloatingPillPanel?
+    let coordinator: DictationCoordinator
+
+    override init() {
+        let appState = LocalmocoAppState()
+        let permissions = PermissionsManager()
+        self.coordinator = DictationCoordinator(appState: appState, permissions: permissions)
+        super.init()
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
+        _ = coordinator.startHotkeyMonitoring()
     }
 
-    func toggleHUD() {
-        if let panel = hudPanel, panel.isVisible {
-            panel.hide()
-            appState.isHUDVisible = false
-            appState.hudState = .idle
-            appState.liveAmplitude = 0.0
-            return
-        }
-
-        showHUD(autoDismiss: nil)
-    }
-
-    #if DEBUG
-    func previewHUDState(_ newState: DictationHUDState, amplitude: Double, autoDismiss: Double? = nil) {
-        appState.hudState = newState
-        appState.liveAmplitude = amplitude
-        showHUD(autoDismiss: autoDismiss)
-    }
-    #endif
-
-    private func showHUD(autoDismiss: Double?) {
-        let panel = hudPanel ?? FloatingPillPanel(appState: appState)
-        hudPanel = panel
-        appState.isHUDVisible = true
-        panel.show(placement: appState.hudPlacement, autoDismissAfter: autoDismiss)
+    func applicationWillTerminate(_ notification: Notification) {
+        coordinator.stopAll()
     }
 }

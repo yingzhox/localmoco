@@ -64,12 +64,15 @@ struct ModelOption: Identifiable, Sendable {
     let id: String
     let name: String
     let languageTag: ModelLanguageTag
+    let paramLabel: String
     let sizeLabel: String
+    let ramLabel: String
     let runtimeLabel: String
     let latencyLabel: String
+    let licenseLabel: String
 
     var summaryLine: String {
-        "\(sizeLabel) · \(runtimeLabel) · \(latencyLabel)"
+        "\(paramLabel) · \(sizeLabel) · \(ramLabel) · \(runtimeLabel) · \(latencyLabel) · \(licenseLabel)"
     }
 
     /// Delegates language compatibility evaluation directly to `crates/localmoco-core` via `localmoco-ffi`.
@@ -108,6 +111,7 @@ final class LocalmocoAppState {
     var hudState: DictationHUDState = .idle
     var isHUDVisible: Bool = false
     var isHotkeyActive: Bool = false
+    var speechAnalyzerAvailable: Bool = false
     var liveAmplitude: Double = 0.0
 
     // General
@@ -128,61 +132,167 @@ final class LocalmocoAppState {
     var vadSensitivity: Double = 0.75
 
     // Models (mirrors `BUILTIN_MODELS` in `crates/localmoco-core/src/models.rs`)
-    var selectedAsrModelID: String = "parakeet-redux-coreml"
-    var selectedCleanupModelID: String = "qwen35-0.8b-q4"
+    var selectedAsrModelID: String = "apple-speech-analyzer"
+    var selectedCleanupModelID: String = "qwen3-0.6b-q4"
     var keepCleanupWarm: Bool = true
 
     let asrModels: [ModelOption] = [
         ModelOption(
+            id: "apple-speech-analyzer",
+            name: "Apple SpeechAnalyzer (macOS 26+)",
+            languageTag: .englishOnly,
+            paramLabel: "OS",
+            sizeLabel: "0 MB",
+            ramLabel: "~0 MB app RAM",
+            runtimeLabel: "Apple Silicon",
+            latencyLabel: "~85 ms tail",
+            licenseLabel: "Apple OS"
+        ),
+        ModelOption(
             id: "parakeet-redux-coreml",
             name: "Parakeet-Redux 0.6B",
             languageTag: .euMultilingual,
+            paramLabel: "600M",
             sizeLabel: "178 MB",
-            runtimeLabel: "Apple Neural Engine",
-            latencyLabel: "~95 ms tail"
+            ramLabel: "~240 MB ANE",
+            runtimeLabel: "CoreML / ANE",
+            latencyLabel: "~95 ms tail",
+            licenseLabel: "CC-BY-4.0"
+        ),
+        ModelOption(
+            id: "moonshine-streaming-tiny-en",
+            name: "Moonshine Streaming Tiny",
+            languageTag: .englishOnly,
+            paramLabel: "34M",
+            sizeLabel: "34 MB",
+            ramLabel: "~130 MB RAM",
+            runtimeLabel: "ONNX INT8",
+            latencyLabel: "~65 ms tail",
+            licenseLabel: "MIT"
+        ),
+        ModelOption(
+            id: "moonshine-streaming-small-en",
+            name: "Moonshine Streaming Small",
+            languageTag: .englishOnly,
+            paramLabel: "123M",
+            sizeLabel: "170 MB",
+            ramLabel: "~380 MB RAM",
+            runtimeLabel: "ONNX INT8",
+            latencyLabel: "~105 ms tail",
+            licenseLabel: "MIT"
         ),
         ModelOption(
             id: "moonshine-v2-en-onnx",
             name: "Moonshine v2 Medium",
             languageTag: .englishOnly,
+            paramLabel: "245M",
             sizeLabel: "245 MB",
-            runtimeLabel: "ONNX CoreML",
-            latencyLabel: "~115 ms tail"
+            ramLabel: "~480 MB RAM",
+            runtimeLabel: "ONNX INT8",
+            latencyLabel: "~115 ms tail",
+            licenseLabel: "MIT"
+        ),
+        ModelOption(
+            id: "sherpa-zipformer-bilingual-zh-en",
+            name: "Zipformer Bilingual (EN + 中文)",
+            languageTag: .codeSwitching,
+            paramLabel: "65M",
+            sizeLabel: "95 MB",
+            ramLabel: "~240 MB RAM",
+            runtimeLabel: "ONNX INT8",
+            latencyLabel: "~110 ms tail",
+            licenseLabel: "Apache-2.0"
+        ),
+        ModelOption(
+            id: "parakeet-realtime-eou-120m",
+            name: "Parakeet Realtime EOU",
+            languageTag: .englishOnly,
+            paramLabel: "120M",
+            sizeLabel: "135 MB",
+            ramLabel: "~340 MB RAM",
+            runtimeLabel: "ONNX INT8",
+            latencyLabel: "~90 ms tail",
+            licenseLabel: "NVIDIA Open"
+        ),
+        ModelOption(
+            id: "voxnexus-asr-en-24m",
+            name: "VoxNexus-ASR 24M",
+            languageTag: .englishOnly,
+            paramLabel: "24M",
+            sizeLabel: "27 MB",
+            ramLabel: "~100 MB RAM",
+            runtimeLabel: "ONNX INT8",
+            latencyLabel: "~75 ms tail",
+            licenseLabel: "VoxNexus Community"
         ),
         ModelOption(
             id: "qwen3-asr-streaming",
-            name: "Qwen3-ASR Streaming",
+            name: "Qwen3-ASR 0.6B (High RAM)",
             languageTag: .codeSwitching,
+            paramLabel: "600M",
             sizeLabel: "410 MB",
-            runtimeLabel: "Metal / ANE",
-            latencyLabel: "~140 ms tail"
+            ramLabel: "~1.9 GB RAM",
+            runtimeLabel: "ONNX INT8",
+            latencyLabel: "~140 ms tail",
+            licenseLabel: "Apache-2.0"
         ),
     ]
 
     let cleanupModels: [ModelOption] = [
         ModelOption(
+            id: "qwen3-0.6b-q4",
+            name: "Qwen 3 0.6B (Q4)",
+            languageTag: .codeSwitching,
+            paramLabel: "600M",
+            sizeLabel: "450 MB",
+            ramLabel: "~450 MB RAM",
+            runtimeLabel: "Local LLM",
+            latencyLabel: "~175 ms",
+            licenseLabel: "Apache-2.0"
+        ),
+        ModelOption(
+            id: "lfm2-700m-q4",
+            name: "Liquid LFM2 700M (Q4)",
+            languageTag: .multilingual,
+            paramLabel: "700M",
+            sizeLabel: "470 MB",
+            ramLabel: "~470 MB RAM",
+            runtimeLabel: "Local LLM",
+            latencyLabel: "~142 ms",
+            licenseLabel: "LFM Open"
+        ),
+        ModelOption(
             id: "qwen35-0.8b-q4",
             name: "Qwen 3.5 0.8B (Q4)",
             languageTag: .codeSwitching,
-            sizeLabel: "580 MB active",
+            paramLabel: "800M",
+            sizeLabel: "580 MB",
+            ramLabel: "~640 MB RAM",
             runtimeLabel: "Local LLM",
-            latencyLabel: "~145 ms"
+            latencyLabel: "~185 ms",
+            licenseLabel: "Apache-2.0"
         ),
         ModelOption(
             id: "gemma4-e2b-q4",
             name: "Gemma 4 E2B (Q4)",
             languageTag: .multilingual,
-            sizeLabel: "1.3 GB active",
+            paramLabel: "2B",
+            sizeLabel: "1.3 GB",
+            ramLabel: "~1.45 GB RAM",
             runtimeLabel: "Local LLM",
-            latencyLabel: "~210 ms"
+            latencyLabel: "~210 ms",
+            licenseLabel: "Gemma Terms"
         ),
         ModelOption(
             id: "rules-only",
             name: "Rules Only (No LLM)",
             languageTag: .languageAgnostic,
+            paramLabel: "0M",
             sizeLabel: "0 MB",
+            ramLabel: "0 MB RAM",
             runtimeLabel: "Deterministic",
-            latencyLabel: "<5 ms"
+            latencyLabel: "<5 ms",
+            licenseLabel: "Apache-2.0"
         ),
     ]
 

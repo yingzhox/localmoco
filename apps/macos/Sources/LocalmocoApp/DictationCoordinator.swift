@@ -23,6 +23,14 @@ final class DictationCoordinator {
     let permissions: PermissionsManager
     private let coreSession = LocalmocoCoreSession()
     private let speechEngine = AppleOnDeviceSpeechEngine()
+    #if compiler(>=6.2)
+    private let modernSpeechStorage: AnyObject? = {
+        if #available(macOS 26.0, *) {
+            return AppleSpeechAnalyzerEngine()
+        }
+        return nil
+    }()
+    #endif
     private let hotkeyMonitor = GlobalHotkeyMonitor()
     private let audioCapture = AudioCaptureService()
     private let customBackend: (any DictationBackend)?
@@ -32,6 +40,7 @@ final class DictationCoordinator {
     private var sessionStartDate: Date?
     private var activeCaptureGeneration: UInt64?
     private var activeSpeechGeneration: UInt64?
+    private var activeSpeechUsesModernAnalyzer: Bool = false
     private var activeSessionID: UInt64 = 0
     private var elapsedTimerTask: Task<Void, Never>?
     private var sessionTask: Task<Void, Never>?
@@ -59,16 +68,29 @@ final class DictationCoordinator {
 
         speechEngine.onPartial = { [weak self] generation, partialText in
             guard let self,
+                  !self.activeSpeechUsesModernAnalyzer,
                   self.activeSpeechGeneration == generation,
                   let context = self.activeContext
             else { return }
-            if !self.appState.isAppBlocked(bundleID: context.appID) {
-                self.appState.hudState = .streaming(partialText: partialText, appName: context.appName)
-                if self.appState.isHUDVisible {
-                    self.hudPanel?.show(placement: self.appState.hudPlacement)
-                }
-            }
+            self.updateHUDPartial(partialText, context: context)
         }
+
+        #if compiler(>=6.2)
+        if #available(macOS 26.0, *), let modern = modernSpeechStorage as? AppleSpeechAnalyzerEngine {
+            modern.onPartial = { [weak self] generation, partialText in
+                guard let self,
+                      self.activeSpeechUsesModernAnalyzer,
+                      self.activeSpeechGeneration == generation,
+                      let context = self.activeContext
+                else { return }
+                self.updateHUDPartial(partialText, context: context)
+            }
+            modern.onReadinessChanged = { [weak self] ready in
+                self?.appState.speechAnalyzerAvailable = ready
+            }
+            modern.prepareIfAvailable()
+        }
+        #endif
 
         hotkeyMonitor.onStart = { [weak self] in
             self?.beginDictation()
@@ -121,7 +143,9 @@ final class DictationCoordinator {
         sessionTask?.cancel()
         sessionTask = nil
         speechEngine.cancel()
+        cancelModernSpeech()
         activeSpeechGeneration = nil
+        activeSpeechUsesModernAnalyzer = false
         activeSessionID &+= 1
         let currentSessionID = activeSessionID
 
@@ -141,15 +165,29 @@ final class DictationCoordinator {
         }
         showHUD(autoDismiss: nil)
 
-        // Start on-device streaming ASR when authorized and no custom override backend is set.
-        if customBackend == nil, let speechGen = try? speechEngine.start(languageMode: languageMode) {
-            activeSpeechGeneration = speechGen
-            let engine = self.speechEngine
-            audioCapture.onAudioBuffer = { buffer in
-                engine.append(buffer: buffer, generation: speechGen)
+        // Start on-device streaming ASR: prefer macOS 26+ SpeechAnalyzer when its asset is
+        // installed, falling back seamlessly to SFSpeechRecognizer.
+        audioCapture.onAudioBuffer = nil
+        audioCapture.onSamples16k = nil
+        if customBackend == nil {
+            if let modernGen = startModernSpeechIfReady(languageMode: languageMode) {
+                activeSpeechGeneration = modernGen
+                activeSpeechUsesModernAnalyzer = true
+                #if compiler(>=6.2)
+                if #available(macOS 26.0, *), let modern = modernSpeechStorage as? AppleSpeechAnalyzerEngine {
+                    audioCapture.onSamples16k = { samples in
+                        modern.appendSamples16k(samples, generation: modernGen)
+                    }
+                }
+                #endif
+            } else if let speechGen = try? speechEngine.start(languageMode: languageMode) {
+                activeSpeechGeneration = speechGen
+                activeSpeechUsesModernAnalyzer = false
+                let engine = self.speechEngine
+                audioCapture.onAudioBuffer = { buffer in
+                    engine.append(buffer: buffer, generation: speechGen)
+                }
             }
-        } else {
-            audioCapture.onAudioBuffer = nil
         }
 
         do {
@@ -184,6 +222,7 @@ final class DictationCoordinator {
         elapsedTimerTask = nil
         activeCaptureGeneration = nil
         audioCapture.onAudioBuffer = nil
+        audioCapture.onSamples16k = nil
 
         let samples = audioCapture.stopAndDrainSamples()
         let context = activeContext ?? LocalAppContext(
@@ -195,13 +234,16 @@ final class DictationCoordinator {
             focusedElement: nil
         )
         let speechGen = activeSpeechGeneration
+        let usedModernSpeech = activeSpeechUsesModernAnalyzer
         activeSpeechGeneration = nil
+        activeSpeechUsesModernAnalyzer = false
         activeContext = nil
         appState.liveAmplitude = 0.0
 
         let previousStartTask = sessionTask
         guard !samples.isEmpty else {
             speechEngine.cancel()
+            cancelModernSpeech()
             let coreSession = self.coreSession
             var cleanupTask: Task<Void, Never>?
             if customBackend == nil && speechGen == nil {
@@ -227,6 +269,9 @@ final class DictationCoordinator {
         let finishStarted = Date()
         let coreSession = self.coreSession
         let speechEngine = self.speechEngine
+        #if compiler(>=6.2)
+        let modernStorage = self.modernSpeechStorage
+        #endif
         let backendOverride = self.customBackend
 
         sessionTask = Task { [weak self] in
@@ -237,7 +282,34 @@ final class DictationCoordinator {
             if let backendOverride {
                 result = await backendOverride.transcribeAndClean(samples16k: samples, context: context)
             } else if let speechGen {
-                if let speechOut = await speechEngine.finish(generation: speechGen) {
+                let speechOut: SpeechRecognitionOutput?
+                if usedModernSpeech {
+                    var modernOut: SpeechRecognitionOutput?
+                    #if compiler(>=6.2)
+                    if #available(macOS 26.0, *), let modern = modernStorage as? AppleSpeechAnalyzerEngine {
+                        modernOut = await modern.finish(generation: speechGen)
+                    }
+                    #endif
+                    if let modernOut {
+                        speechOut = modernOut
+                    } else if !Task.isCancelled,
+                              let fallbackGen = await MainActor.run(body: { [weak self] in
+                                  self?.startBufferedLegacyFallbackIfActive(
+                                      sessionID: currentSessionID,
+                                      samples16k: samples,
+                                      languageMode: languageMode
+                                  )
+                              })
+                    {
+                        speechOut = await speechEngine.finish(generation: fallbackGen, timeoutMs: 800)
+                    } else {
+                        speechOut = nil
+                    }
+                } else {
+                    speechOut = await speechEngine.finish(generation: speechGen)
+                }
+
+                if let speechOut {
                     let cleanup = LocalmocoCore.cleanupText(
                         rawText: speechOut.text,
                         confidence: speechOut.confidence,
@@ -329,13 +401,16 @@ final class DictationCoordinator {
         activeSessionID &+= 1
         activeCaptureGeneration = nil
         activeSpeechGeneration = nil
+        activeSpeechUsesModernAnalyzer = false
         audioCapture.onAudioBuffer = nil
+        audioCapture.onSamples16k = nil
         elapsedTimerTask?.cancel()
         elapsedTimerTask = nil
         let previousSessionTask = sessionTask
         previousSessionTask?.cancel()
         sessionTask = nil
         speechEngine.cancel()
+        cancelModernSpeech()
         audioCapture.stopAndDiscard()
         activeContext = nil
         resetAndHideHUD()
@@ -351,6 +426,41 @@ final class DictationCoordinator {
         if rearmIdleUnload {
             scheduleIdleUnload(after: cancelCoreTask)
         }
+    }
+
+    private func updateHUDPartial(_ partialText: String, context: LocalAppContext) {
+        if !appState.isAppBlocked(bundleID: context.appID) {
+            appState.hudState = .streaming(partialText: partialText, appName: context.appName)
+            if appState.isHUDVisible {
+                hudPanel?.show(placement: appState.hudPlacement)
+            }
+        }
+    }
+
+    private func startBufferedLegacyFallbackIfActive(
+        sessionID: UInt64,
+        samples16k: [Float],
+        languageMode: LanguageModeOption
+    ) -> UInt64? {
+        guard !Task.isCancelled, activeSessionID == sessionID else { return nil }
+        return speechEngine.startBuffered(samples16k: samples16k, languageMode: languageMode)
+    }
+
+    private func startModernSpeechIfReady(languageMode: LanguageModeOption) -> UInt64? {
+        #if compiler(>=6.2)
+        if #available(macOS 26.0, *), let modern = modernSpeechStorage as? AppleSpeechAnalyzerEngine {
+            return try? modern.start(languageMode: languageMode)
+        }
+        #endif
+        return nil
+    }
+
+    private func cancelModernSpeech() {
+        #if compiler(>=6.2)
+        if #available(macOS 26.0, *), let modern = modernSpeechStorage as? AppleSpeechAnalyzerEngine {
+            modern.cancel()
+        }
+        #endif
     }
 
     private func startElapsedTicker(appName: String) {

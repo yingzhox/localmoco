@@ -29,6 +29,10 @@ final class AudioCaptureService: @unchecked Sendable {
     /// Called synchronously on the audio tap thread with each live PCM buffer for streaming ASR.
     var onAudioBuffer: (@Sendable (AVAudioPCMBuffer) -> Void)?
 
+    /// Called synchronously on the audio tap thread with pre-converted 16 kHz mono float samples
+    /// (zero extra allocations or conversions on the tap thread).
+    var onSamples16k: (@Sendable (UnsafeBufferPointer<Float>) -> Void)?
+
     /// Enumerates connected audio input devices using `AVCaptureDevice.DiscoverySession`.
     static func availableInputDeviceNames() -> [String] {
         let session = AVCaptureDevice.DiscoverySession(
@@ -78,6 +82,7 @@ final class AudioCaptureService: @unchecked Sendable {
         let reusableOutBuffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: maxOutFrames)
         let amplitudeCallback = onAmplitude
         let bufferCallback = onAudioBuffer
+        let samplesCallback = onSamples16k
 
         inputNode.installTap(onBus: 0, bufferSize: tapFrames, format: hwFormat) { [weak self] buffer, _ in
             guard let self else { return }
@@ -106,6 +111,7 @@ final class AudioCaptureService: @unchecked Sendable {
                     outBuffer: outBuffer,
                     converter: converter
                 ) { ptr in
+                    samplesCallback?(ptr)
                     self.state.withLockUnchecked { s in
                         if s.isCapturing && s.generation == generation {
                             s.samples16k.append(contentsOf: ptr)

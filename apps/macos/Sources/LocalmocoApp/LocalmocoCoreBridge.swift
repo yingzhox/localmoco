@@ -95,6 +95,80 @@ enum LocalmocoCore {
         }
     }
 
+    struct ModelStoreError: LocalizedError, Sendable {
+        let message: String
+        var errorDescription: String? { message }
+    }
+
+    static func installModelFile(
+        modelID: String,
+        sourceFilePath: String,
+        expectedSHA256: String? = nil,
+        cacheDir: String = defaultModelCacheDirectory
+    ) throws {
+        var errorPtr: UnsafeMutablePointer<CChar>?
+        let ok = cacheDir.withCString { dirPtr in
+            modelID.withCString { idPtr in
+                sourceFilePath.withCString { srcPtr in
+                    withOptionalCString(expectedSHA256) { shaPtr in
+                        localmoco_model_install_file(dirPtr, idPtr, srcPtr, shaPtr, &errorPtr)
+                    }
+                }
+            }
+        }
+        defer {
+            if let errorPtr {
+                localmoco_string_free(errorPtr)
+            }
+        }
+        if !ok {
+            let msg = errorPtr.map { String(cString: $0) } ?? "Failed to install model \(modelID)"
+            throw ModelStoreError(message: msg)
+        }
+    }
+
+    @discardableResult
+    static func removeModel(
+        modelID: String,
+        cacheDir: String = defaultModelCacheDirectory
+    ) throws -> Bool {
+        var removed = false
+        var errorPtr: UnsafeMutablePointer<CChar>?
+        let ok = cacheDir.withCString { dirPtr in
+            modelID.withCString { idPtr in
+                localmoco_model_remove(dirPtr, idPtr, &removed, &errorPtr)
+            }
+        }
+        defer {
+            if let errorPtr {
+                localmoco_string_free(errorPtr)
+            }
+        }
+        if !ok {
+            let msg = errorPtr.map { String(cString: $0) } ?? "Failed to remove model \(modelID)"
+            throw ModelStoreError(message: msg)
+        }
+        return removed
+    }
+
+    static func totalModelCacheBytes(cacheDir: String = defaultModelCacheDirectory) throws -> UInt64 {
+        var total: UInt64 = 0
+        var errorPtr: UnsafeMutablePointer<CChar>?
+        let ok = cacheDir.withCString { dirPtr in
+            localmoco_model_cache_total_bytes(dirPtr, &total, &errorPtr)
+        }
+        defer {
+            if let errorPtr {
+                localmoco_string_free(errorPtr)
+            }
+        }
+        if !ok {
+            let msg = errorPtr.map { String(cString: $0) } ?? "Failed to inspect model cache"
+            throw ModelStoreError(message: msg)
+        }
+        return total
+    }
+
     struct CleanupOutput: Sendable {
         let cleanedText: String
         let isCloudBoost: Bool

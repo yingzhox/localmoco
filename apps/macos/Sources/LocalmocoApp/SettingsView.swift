@@ -7,7 +7,7 @@ struct SettingsView: View {
     let permissions: PermissionsManager
     let onRetryHotkey: () -> Void
     @State private var newVocabTerm: String = ""
-    @State private var modelCacheStatuses: [String: LocalmocoCore.ModelCacheStatus] = [:]
+    @State private var modelCache = ModelCacheManager()
 
     var body: some View {
         let palette = appState.finish.palette
@@ -278,6 +278,38 @@ struct SettingsView: View {
                     .settingsCard(palette: palette)
             }
 
+            HStack(spacing: 12) {
+                Text("Local Cache: \(modelCache.formattedTotalCacheSize)")
+                    .font(.system(size: 12, design: .monospaced))
+                    .foregroundStyle(palette.textSecondary)
+                Spacer()
+                Button("Open Folder") {
+                    modelCache.openCacheFolder()
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 11.5))
+                .foregroundStyle(palette.textSecondary)
+                Button("Refresh") {
+                    Task { await refreshModelCacheStatuses() }
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 11.5))
+                .foregroundStyle(palette.textSecondary)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 9)
+            .settingsCard(palette: palette)
+
+            if let errorMessage = modelCache.lastErrorMessage {
+                Text(errorMessage)
+                    .font(.system(size: 12))
+                    .foregroundStyle(palette.statusError)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 9)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .settingsCard(palette: palette)
+            }
+
             modelList(
                 title: "Speech Recognition",
                 models: appState.asrModels,
@@ -309,15 +341,7 @@ struct SettingsView: View {
 
     private func refreshModelCacheStatuses() async {
         let modelIDs = (appState.asrModels + appState.cleanupModels).map(\.id)
-        let cacheDir = LocalmocoCore.defaultModelCacheDirectory
-        let statuses = await Task.detached(priority: .utility) {
-            var map: [String: LocalmocoCore.ModelCacheStatus] = [:]
-            for id in modelIDs {
-                map[id] = LocalmocoCore.modelCacheStatus(modelID: id, cacheDir: cacheDir)
-            }
-            return map
-        }.value
-        modelCacheStatuses = statuses
+        await modelCache.refresh(modelIDs: modelIDs)
     }
 
     private func modelList(
@@ -340,59 +364,91 @@ struct SettingsView: View {
                         Divider().overlay(palette.hairlineBorder)
                     }
 
-                    Button {
-                        selectedID.wrappedValue = model.id
-                    } label: {
-                        HStack(spacing: 12) {
-                            VStack(alignment: .leading, spacing: 3) {
-                                HStack(spacing: 8) {
-                                    Text(model.name)
-                                        .font(.system(size: 13, weight: .medium))
-                                        .foregroundStyle(palette.textPrimary)
-                                    Text(model.languageTag.rawValue)
-                                        .font(.system(size: 11))
-                                        .foregroundStyle(badgeColor(for: verdict, palette: palette))
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 2)
-                                        .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
-                                    if model.id == "apple-speech-analyzer" {
-                                        Text(appState.speechAnalyzerAvailable ? "Ready (macOS 26)" : "Fallback (SFSpeech)")
+                    HStack(spacing: 10) {
+                        Button {
+                            selectedID.wrappedValue = model.id
+                        } label: {
+                            HStack(spacing: 12) {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    HStack(spacing: 8) {
+                                        Text(model.name)
+                                            .font(.system(size: 13, weight: .medium))
+                                            .foregroundStyle(palette.textPrimary)
+                                        Text(model.languageTag.rawValue)
                                             .font(.system(size: 11))
-                                            .foregroundStyle(appState.speechAnalyzerAvailable ? palette.statusVerified : palette.statusWarning)
+                                            .foregroundStyle(badgeColor(for: verdict, palette: palette))
                                             .padding(.horizontal, 6)
                                             .padding(.vertical, 2)
-                                            .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
-                                    } else if let cacheStatus = modelCacheStatuses[model.id] {
-                                        Text(cacheStatus.displayLabel)
-                                            .font(.system(size: 11))
-                                            .foregroundStyle(cacheStatusColor(for: cacheStatus, palette: palette))
-                                            .padding(.horizontal, 6)
-                                            .padding(.vertical, 2)
-                                            .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                            .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                        if model.id == "apple-speech-analyzer" {
+                                            Text(appState.speechAnalyzerAvailable ? "Ready (macOS 26)" : "Fallback (SFSpeech)")
+                                                .font(.system(size: 11))
+                                                .foregroundStyle(appState.speechAnalyzerAvailable ? palette.statusVerified : palette.statusWarning)
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 2)
+                                                .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                        } else if let cacheStatus = modelCache.statuses[model.id] {
+                                            Text(cacheStatus.displayLabel)
+                                                .font(.system(size: 11))
+                                                .foregroundStyle(cacheStatusColor(for: cacheStatus, palette: palette))
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 2)
+                                                .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                        }
+                                    }
+                                    Text(model.summaryLine)
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(palette.textMuted)
+                                    if case let .limited(reason) = verdict {
+                                        Text("Limited: \(reason)")
+                                            .font(.system(size: 11.5))
+                                            .foregroundStyle(palette.statusWarning)
+                                    } else if case let .incompatible(reason) = verdict {
+                                        Text("Incompatible: \(reason)")
+                                            .font(.system(size: 11.5))
+                                            .foregroundStyle(palette.statusError)
                                     }
                                 }
-                                Text(model.summaryLine)
-                                    .font(.system(size: 12))
-                                    .foregroundStyle(palette.textMuted)
-                                if case let .limited(reason) = verdict {
-                                    Text("Limited: \(reason)")
-                                        .font(.system(size: 11.5))
-                                        .foregroundStyle(palette.statusWarning)
-                                } else if case let .incompatible(reason) = verdict {
-                                    Text("Incompatible: \(reason)")
-                                        .font(.system(size: 11.5))
-                                        .foregroundStyle(palette.statusError)
-                                }
+                                Spacer()
                             }
-                            Spacer()
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+
+                        if let status = modelCache.statuses[model.id],
+                           case .installed = status
+                        {
+                            Button("Remove") {
+                                let allIDs = (appState.asrModels + appState.cleanupModels).map(\.id)
+                                Task { await modelCache.remove(modelID: model.id, allModelIDs: allIDs) }
+                            }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(palette.textMuted)
+                            .disabled(modelCache.busyModelIDs.contains(model.id))
+                        } else if let status = modelCache.statuses[model.id],
+                                  case .corrupted = status
+                        {
+                            Button("Remove") {
+                                let allIDs = (appState.asrModels + appState.cleanupModels).map(\.id)
+                                Task { await modelCache.remove(modelID: model.id, allModelIDs: allIDs) }
+                            }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(palette.statusError)
+                            .disabled(modelCache.busyModelIDs.contains(model.id))
+                        }
+
+                        Button {
+                            selectedID.wrappedValue = model.id
+                        } label: {
                             radioIndicator(selected: isSelected, palette: palette)
                         }
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 10)
-                        .background(isSelected ? palette.activeSidebarPill : Color.clear)
-                        .contentShape(Rectangle())
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .background(isSelected ? palette.activeSidebarPill : Color.clear)
                     .opacity(verdict == .compatible ? 1.0 : 0.65)
                 }
             }

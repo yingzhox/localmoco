@@ -97,6 +97,36 @@ uint8_t localmoco_model_cache_status(
     uint64_t *out_size_bytes
 );
 
+/* Verifies `source_file_path` against `expected_sha256` (or the catalog pin) and atomically
+ * installs it into `<cache_dir>/<model_id>/model.bin`.
+ * On failure, writes an owned UTF-8 error message into `*out_error` (must be freed). */
+bool localmoco_model_install_file(
+    const char *cache_dir,
+    const char *model_id,
+    const char *source_file_path,
+    const char *expected_sha256,
+    char **out_error
+);
+
+/* Removes a cached model directory under `cache_dir`.
+ * Writes whether a directory was removed into `*out_removed` when non-null.
+ * On failure, writes an owned UTF-8 error message into `*out_error` (must be freed). */
+bool localmoco_model_remove(
+    const char *cache_dir,
+    const char *model_id,
+    bool *out_removed,
+    char **out_error
+);
+
+/* Computes total bytes occupied by installed model weights under `cache_dir`.
+ * Writes 0 on missing/empty cache and returns true; returns false and writes `*out_error`
+ * (must be freed) when `cache_dir` is invalid or unreadable. */
+bool localmoco_model_cache_total_bytes(
+    const char *cache_dir,
+    uint64_t *out_bytes,
+    char **out_error
+);
+
 /* Runs a raw transcript through `localmoco-core`'s cleanup & privacy routing policy.
  * `*out_cleaned` is an owned UTF-8 string that must be freed with `localmoco_string_free`. */
 bool localmoco_cleanup_text(

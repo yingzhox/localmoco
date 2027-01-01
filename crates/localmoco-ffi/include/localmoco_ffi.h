@@ -57,7 +57,18 @@ uint8_t localmoco_check_model_compatibility(
 LocalmocoSessionHandle *localmoco_session_new(void);
 void localmoco_session_free(LocalmocoSessionHandle *handle);
 
-/* Transitions Idle -> Recording with active-app context and language mode. */
+/* Configures Stage-0 audio frontend parameters on an idle session handle.
+ * Returns false if handle is null, vad_sensitivity is non-finite, or a session is active. */
+bool localmoco_session_configure_frontend(
+    LocalmocoSessionHandle *handle,
+    bool clear_voice_enabled,
+    bool neural_vad_enabled,
+    bool smart_turn_enabled,
+    float vad_sensitivity,
+    uint64_t silence_timeout_ms
+);
+
+/* Transitions Idle -> Recording with active-app context and language mode (Push-to-Talk). */
 bool localmoco_session_start(
     LocalmocoSessionHandle *handle,
     const char *app_id,
@@ -66,11 +77,30 @@ bool localmoco_session_start(
     uint8_t lang_mode
 );
 
-/* Feeds 16 kHz mono float32 PCM samples through FrameChunker -> EnergyVad -> DictationSession. */
+/* Transitions Idle -> Recording in Hands-Free mode (2x Right Cmd) with end-of-turn detection. */
+bool localmoco_session_start_hands_free(
+    LocalmocoSessionHandle *handle,
+    const char *app_id,
+    const char *app_name,
+    const char *surrounding_text,
+    uint8_t lang_mode
+);
+
+/* Feeds 16 kHz mono float32 PCM samples through FrameChunker -> DictationSession
+ * (AudioEnhancer -> VadEngine -> TurnDetector -> TranscriptionEngine). */
 bool localmoco_session_push_audio(
     LocalmocoSessionHandle *handle,
     const float *samples,
     size_t len
+);
+
+/* Feeds 16 kHz mono float32 PCM samples and reports Hands-Free turn-completion status. */
+bool localmoco_session_push_audio_with_turn(
+    LocalmocoSessionHandle *handle,
+    const float *samples,
+    size_t len,
+    bool *out_turn_complete,
+    float *out_turn_probability
 );
 
 /* Transitions Recording -> Finalizing -> Idle and writes outputs.

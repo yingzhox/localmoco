@@ -200,8 +200,20 @@ final class DictationCoordinator {
 
         if customBackend == nil && activeSpeechGeneration == nil {
             let coreSession = self.coreSession
+            let clearVoice = appState.clearVoiceEnabled
+            let neuralVad = appState.neuralVadEnabled
+            let smartTurn = appState.smartTurnEnabled
+            let vadSensitivity = Float(appState.vadSensitivity)
+            let silenceTimeoutMs = UInt64(appState.silenceTimeoutMs.rounded())
             sessionTask = Task { [weak self] in
                 await coreSession.cancel()
+                _ = await coreSession.configureFrontend(
+                    clearVoiceEnabled: clearVoice,
+                    neuralVadEnabled: neuralVad,
+                    smartTurnEnabled: smartTurn,
+                    vadSensitivity: vadSensitivity,
+                    silenceTimeoutMs: silenceTimeoutMs
+                )
                 let started = await coreSession.start(context: context, languageMode: languageMode)
                 guard !started else { return }
                 await MainActor.run {

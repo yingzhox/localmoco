@@ -254,6 +254,25 @@ actor LocalmocoCoreSession {
     }
 
     @discardableResult
+    func configureFrontend(
+        clearVoiceEnabled: Bool,
+        neuralVadEnabled: Bool,
+        smartTurnEnabled: Bool,
+        vadSensitivity: Float,
+        silenceTimeoutMs: UInt64
+    ) -> Bool {
+        guard let handle else { return false }
+        return localmoco_session_configure_frontend(
+            handle,
+            clearVoiceEnabled,
+            neuralVadEnabled,
+            smartTurnEnabled,
+            vadSensitivity,
+            silenceTimeoutMs
+        )
+    }
+
+    @discardableResult
     func start(context: LocalAppContext, languageMode: LanguageModeOption) -> Bool {
         guard !Task.isCancelled, let handle else { return false }
         return context.appID.withCString { appIDPtr in
@@ -272,11 +291,57 @@ actor LocalmocoCoreSession {
     }
 
     @discardableResult
+    func startHandsFree(context: LocalAppContext, languageMode: LanguageModeOption) -> Bool {
+        guard !Task.isCancelled, let handle else { return false }
+        return context.appID.withCString { appIDPtr in
+            context.appName.withCString { appNamePtr in
+                withOptionalCString(context.surroundingText) { surroundingPtr in
+                    localmoco_session_start_hands_free(
+                        handle,
+                        appIDPtr,
+                        appNamePtr,
+                        surroundingPtr,
+                        languageMode.ffiCode
+                    )
+                }
+            }
+        }
+    }
+
+    struct TurnAudioStatus: Sendable {
+        let ok: Bool
+        let turnComplete: Bool
+        let completionProbability: Float
+    }
+
+    @discardableResult
     func pushAudio(_ samples: [Float]) -> Bool {
         guard let handle else { return false }
         return samples.withUnsafeBufferPointer { buf in
             localmoco_session_push_audio(handle, buf.baseAddress, buf.count)
         }
+    }
+
+    func pushAudioWithTurn(_ samples: [Float]) -> TurnAudioStatus {
+        guard let handle else {
+            return TurnAudioStatus(ok: false, turnComplete: false, completionProbability: 0)
+        }
+        var turnComplete = false
+        var probability: Float = 0
+        let ok = samples.withUnsafeBufferPointer { buf in
+            localmoco_session_push_audio_with_turn(
+                handle,
+                buf.baseAddress,
+                buf.count,
+                &turnComplete,
+                &probability
+            )
+        }
+        return TurnAudioStatus(
+            ok: ok,
+            turnComplete: turnComplete,
+            completionProbability: probability
+        )
     }
 
     func finish() -> FinishOutput? {

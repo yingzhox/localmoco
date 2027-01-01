@@ -15,6 +15,15 @@ struct PersistedAppState: Codable, Sendable {
     var cloudEscalationThreshold: Double
     var showRawASRInHistory: Bool
     var history: [TranscriptHistoryItem]
+    // Stage-0 Audio Frontend preferences (optional for backwards-compatible state.json decoding).
+    var clearVoiceEnabled: Bool?
+    var selectedEnhancerModelID: String?
+    var neuralVadEnabled: Bool?
+    var selectedVadModelID: String?
+    var smartTurnEnabled: Bool?
+    var selectedTurnModelID: String?
+    var vadSensitivity: Double?
+    var silenceTimeoutMs: Int?
 }
 
 /// Privacy-safe local JSON store under `~/Library/Application Support/Localmoco/state.json`

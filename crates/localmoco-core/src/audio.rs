@@ -159,6 +159,48 @@ impl FrameChunker {
     }
 }
 
+/// Maximum rolling 16 kHz mono audio window retained for semantic turn detection (8 seconds).
+pub const MAX_TURN_WINDOW_SAMPLES: usize = 16_000 * 8;
+
+/// Port implemented by real-time 16 kHz mono speech enhancement / noise suppression engines
+/// (e.g., GTCRN or `DeepFilterNet3` via ONNX Runtime) running upstream of VAD and ASR.
+pub trait AudioEnhancer {
+    /// Stable model or engine identifier (e.g. `"passthrough"`, `"gtcrn-denoise"`, `"deepfilternet3"`).
+    fn id(&self) -> &'static str {
+        "passthrough"
+    }
+
+    /// Optionally preloads model weights into memory ahead of recording.
+    fn warmup(&mut self) -> Result<(), CoreError> {
+        Ok(())
+    }
+
+    /// Optionally releases resident weights after an idle period to preserve `<40 MB` idle RAM.
+    fn unload(&mut self) {}
+
+    /// Denoises a single 16 kHz mono PCM frame upstream of VAD and ASR.
+    fn enhance(&mut self, frame: &AudioFrame) -> Result<AudioFrame, CoreError>;
+
+    /// Resets any streaming recurrent or STFT overlap-add caches between sessions.
+    fn reset(&mut self);
+}
+
+/// Default zero-overhead enhancer that forwards frames unmodified.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct PassthroughEnhancer;
+
+impl AudioEnhancer for PassthroughEnhancer {
+    fn id(&self) -> &'static str {
+        "passthrough"
+    }
+
+    fn enhance(&mut self, frame: &AudioFrame) -> Result<AudioFrame, CoreError> {
+        Ok(frame.clone())
+    }
+
+    fn reset(&mut self) {}
+}
+
 /// Voice Activity Detection state reported for an incoming audio frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VadState {
@@ -168,8 +210,184 @@ pub enum VadState {
 
 /// Port implemented by local VAD engines (Silero VAD via `ort` or lightweight energy VAD).
 pub trait VadEngine {
+    /// Optionally preloads model weights into memory ahead of recording.
+    fn warmup(&mut self) -> Result<(), CoreError> {
+        Ok(())
+    }
+
+    /// Optionally releases resident weights after an idle period to preserve `<40 MB` idle RAM.
+    fn unload(&mut self) {}
+
     fn classify(&mut self, frame: &AudioFrame) -> VadState;
     fn reset(&mut self);
+}
+
+/// Semantic end-of-turn verdict returned during a pause in Hands-Free (`2× Right ⌘`) mode.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TurnDecision {
+    /// Speaker appears to have paused mid-thought; keep recording.
+    Incomplete {
+        /// Model confidence in `[0.0, 1.0]` that the turn is complete.
+        completion_probability: f32,
+    },
+    /// Speaker appears to have finished their turn; finalize dictation.
+    Complete {
+        /// Model confidence in `[0.0, 1.0]` that the turn is complete.
+        completion_probability: f32,
+    },
+}
+
+impl TurnDecision {
+    #[must_use]
+    pub const fn is_complete(self) -> bool {
+        matches!(self, Self::Complete { .. })
+    }
+
+    #[must_use]
+    pub const fn completion_probability(self) -> f32 {
+        match self {
+            Self::Incomplete {
+                completion_probability,
+            }
+            | Self::Complete {
+                completion_probability,
+            } => completion_probability,
+        }
+    }
+}
+
+/// Snapshot passed to a [`TurnDetector`] during trailing silence in Hands-Free mode.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TurnEvaluationInput<'a> {
+    /// Recent enhanced 16 kHz mono PCM audio ending at the pause (up to 8 seconds).
+    pub recent_audio: &'a AudioFrame,
+    /// Duration of contiguous trailing silence observed by VAD since the last voiced frame.
+    pub trailing_silence_ms: u64,
+    /// Total duration of voiced speech observed in the current Hands-Free turn.
+    pub speech_duration_ms: u64,
+}
+
+/// Port implemented by end-of-turn detectors (e.g. `smart-turn-v3` ONNX or silence timeout)
+/// evaluated only during trailing pauses in Hands-Free mode (`2× Right ⌘`).
+pub trait TurnDetector {
+    /// Stable model or engine identifier (e.g. `"silence-timeout"`, `"smart-turn-v3"`).
+    fn id(&self) -> &'static str {
+        "silence-timeout"
+    }
+
+    /// Optionally preloads model weights into memory ahead of Hands-Free dictation.
+    fn warmup(&mut self) -> Result<(), CoreError> {
+        Ok(())
+    }
+
+    /// Optionally releases resident weights after an idle period to preserve `<40 MB` idle RAM.
+    fn unload(&mut self) {}
+
+    /// Whether [`Self::evaluate`] inspects `TurnEvaluationInput::recent_audio`.
+    /// Returning `false` lets the session skip materializing the 8-second rolling audio buffer.
+    fn needs_audio_window(&self) -> bool {
+        true
+    }
+
+    /// Minimum trailing silence (ms) before triggering an evaluation pass.
+    fn min_pause_ms(&self) -> u64 {
+        300
+    }
+
+    /// Minimum additional silence (ms) between consecutive evaluation passes while paused.
+    fn eval_interval_ms(&self) -> u64 {
+        250
+    }
+
+    /// Evaluates whether the current trailing pause concludes the user's turn.
+    fn evaluate(&mut self, input: &TurnEvaluationInput<'_>) -> Result<TurnDecision, CoreError>;
+
+    /// Resets any internal state between sessions.
+    fn reset(&mut self);
+}
+
+/// Default Hands-Free turn detector that completes a turn once trailing silence meets a timeout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SilenceTimeoutTurnDetector {
+    silence_timeout_ms: u64,
+    min_speech_ms: u64,
+}
+
+impl SilenceTimeoutTurnDetector {
+    /// Default trailing-silence threshold before ending a Hands-Free utterance.
+    pub const DEFAULT_SILENCE_TIMEOUT_MS: u64 = 1_200;
+    /// Minimum voiced speech required before silence can auto-finalize a turn.
+    pub const DEFAULT_MIN_SPEECH_MS: u64 = 200;
+
+    #[must_use]
+    pub const fn new(silence_timeout_ms: u64, min_speech_ms: u64) -> Self {
+        Self {
+            silence_timeout_ms,
+            min_speech_ms,
+        }
+    }
+
+    #[must_use]
+    pub const fn silence_timeout_ms(&self) -> u64 {
+        self.silence_timeout_ms
+    }
+
+    #[must_use]
+    pub const fn min_speech_ms(&self) -> u64 {
+        self.min_speech_ms
+    }
+}
+
+impl Default for SilenceTimeoutTurnDetector {
+    fn default() -> Self {
+        Self::new(
+            Self::DEFAULT_SILENCE_TIMEOUT_MS,
+            Self::DEFAULT_MIN_SPEECH_MS,
+        )
+    }
+}
+
+impl TurnDetector for SilenceTimeoutTurnDetector {
+    fn id(&self) -> &'static str {
+        "silence-timeout"
+    }
+
+    fn needs_audio_window(&self) -> bool {
+        false
+    }
+
+    fn min_pause_ms(&self) -> u64 {
+        0
+    }
+
+    fn eval_interval_ms(&self) -> u64 {
+        0
+    }
+
+    fn evaluate(&mut self, input: &TurnEvaluationInput<'_>) -> Result<TurnDecision, CoreError> {
+        if input.speech_duration_ms < self.min_speech_ms {
+            return Ok(TurnDecision::Incomplete {
+                completion_probability: 0.0,
+            });
+        }
+        if input.trailing_silence_ms >= self.silence_timeout_ms {
+            Ok(TurnDecision::Complete {
+                completion_probability: 1.0,
+            })
+        } else {
+            #[allow(clippy::cast_precision_loss)]
+            let progress = if self.silence_timeout_ms == 0 {
+                1.0
+            } else {
+                (input.trailing_silence_ms as f32 / self.silence_timeout_ms as f32).clamp(0.0, 0.99)
+            };
+            Ok(TurnDecision::Incomplete {
+                completion_probability: progress,
+            })
+        }
+    }
+
+    fn reset(&mut self) {}
 }
 
 /// Lightweight RMS-energy VAD with hangover smoothing for silence gating and fallback testing.
@@ -290,5 +508,59 @@ mod tests {
         assert_eq!(vad.classify(&quiet), VadState::Speech);
         assert_eq!(vad.classify(&quiet), VadState::Speech);
         assert_eq!(vad.classify(&quiet), VadState::Silence);
+    }
+
+    #[test]
+    fn passthrough_enhancer_preserves_frame_verbatim() {
+        let mut enhancer = PassthroughEnhancer;
+        assert_eq!(enhancer.id(), "passthrough");
+        let frame = AudioFrame {
+            samples: vec![0.1, -0.2, 0.3],
+            sample_rate_hz: 16_000,
+        };
+        let out = enhancer.enhance(&frame).expect("passthrough succeeds");
+        assert_eq!(out, frame);
+        enhancer.reset();
+    }
+
+    #[test]
+    fn silence_timeout_turn_detector_requires_min_speech_and_timeout() {
+        let mut detector = SilenceTimeoutTurnDetector::new(1_200, 200);
+        assert_eq!(detector.id(), "silence-timeout");
+        assert!(!detector.needs_audio_window());
+        let empty = AudioFrame {
+            samples: Vec::new(),
+            sample_rate_hz: 16_000,
+        };
+
+        let too_short = detector
+            .evaluate(&TurnEvaluationInput {
+                recent_audio: &empty,
+                trailing_silence_ms: 2_000,
+                speech_duration_ms: 100,
+            })
+            .expect("evaluate succeeds");
+        assert!(!too_short.is_complete());
+        assert!(too_short.completion_probability().abs() < f32::EPSILON);
+
+        let mid_pause = detector
+            .evaluate(&TurnEvaluationInput {
+                recent_audio: &empty,
+                trailing_silence_ms: 600,
+                speech_duration_ms: 500,
+            })
+            .expect("evaluate succeeds");
+        assert!(!mid_pause.is_complete());
+        assert!((mid_pause.completion_probability() - 0.5).abs() < 0.01);
+
+        let done = detector
+            .evaluate(&TurnEvaluationInput {
+                recent_audio: &empty,
+                trailing_silence_ms: 1_200,
+                speech_duration_ms: 500,
+            })
+            .expect("evaluate succeeds");
+        assert!(done.is_complete());
+        assert!((done.completion_probability() - 1.0).abs() < f32::EPSILON);
     }
 }

@@ -236,25 +236,84 @@ struct SettingsView: View {
                 }
             }
 
-            DisclosureGroup(isExpanded: $appState.showAdvancedAudio) {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack {
-                        Text("VAD Sensitivity")
-                            .font(.system(size: 12.5))
-                            .foregroundStyle(palette.textSecondary)
-                        Spacer()
-                        Text("\(Int(appState.vadSensitivity * 100))%")
-                            .font(.system(size: 12, design: .monospaced))
-                            .foregroundStyle(palette.textPrimary)
+            settingsGroup(palette: palette) {
+                toggleRow(
+                    "Clear Voice (Noise Suppression)",
+                    subtitle: "Denoises fan and background noise before VAD/ASR. Keep off on quiet mics.",
+                    isOn: $appState.clearVoiceEnabled,
+                    palette: palette,
+                    showDivider: false
+                )
+                if appState.clearVoiceEnabled {
+                    settingRow(
+                        "Denoiser Model",
+                        subtitle: "GTCRN: 0.5 MB · 7 MB RAM · 0.41 ms · -14.5pp WER @ 0 dB. DF3: 8.6 MB · -44 dB floor.",
+                        palette: palette
+                    ) {
+                        Picker("", selection: $appState.selectedEnhancerModelID) {
+                            ForEach(appState.enhancerModels) { model in
+                                Text("\(model.name) (\(model.sizeLabel))").tag(model.id)
+                            }
+                        }
+                        .labelsHidden()
+                        .frame(width: 215)
                     }
-                    Slider(value: $appState.vadSensitivity, in: 0.1...0.95)
-                    Text("Higher sensitivity detects quieter speech; lower rejects keyboard and fan noise.")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(palette.textMuted)
+                }
+                toggleRow(
+                    "Neural VAD (Silero v6.3)",
+                    subtitle: "2.2 MB · 0.06 ms/chunk · 0.92 F1 vs 0.71 energy gating on fan and keyboard noise.",
+                    isOn: $appState.neuralVadEnabled,
+                    palette: palette
+                )
+                toggleRow(
+                    "Smart Turn (Hands-Free)",
+                    subtitle: "8.7 MB · 17 ms CPU · waits through mid-thought pauses in 2× Right ⌘ mode (23 langs).",
+                    isOn: $appState.smartTurnEnabled,
+                    palette: palette
+                )
+            }
+
+            Text("Stage-0 ONNX weights (~11.4 MB combined for GTCRN + Silero v6.3 + Smart Turn v3.2) are downloaded separately; toggles currently persist preferences and drive core VAD/timeout.")
+                .font(.system(size: 11))
+                .foregroundStyle(palette.textMuted)
+
+            DisclosureGroup(isExpanded: $appState.showAdvancedAudio) {
+                VStack(alignment: .leading, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("VAD Sensitivity")
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(palette.textSecondary)
+                            Spacer()
+                            Text("\(Int(appState.vadSensitivity * 100))%")
+                                .font(.system(size: 12, design: .monospaced))
+                                .foregroundStyle(palette.textPrimary)
+                        }
+                        Slider(value: $appState.vadSensitivity, in: 0.1...0.95)
+                        Text("Higher sensitivity detects quieter speech; lower rejects keyboard and fan noise.")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(palette.textMuted)
+                    }
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("Hands-Free Silence Timeout")
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(palette.textSecondary)
+                            Spacer()
+                            Text("\(Int(appState.silenceTimeoutMs.rounded())) ms")
+                                .font(.system(size: 12, design: .monospaced))
+                                .foregroundStyle(palette.textPrimary)
+                        }
+                        Slider(value: $appState.silenceTimeoutMs, in: 500...2_500, step: 50)
+                        Text("Baseline pause duration before ending a Hands-Free utterance when Smart Turn is off.")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(palette.textMuted)
+                    }
                 }
                 .padding(.top, 8)
             } label: {
-                Text("Advanced audio settings (VAD)")
+                Text("Advanced audio settings (VAD & turn timeout)")
                     .font(.system(size: 12.5))
                     .foregroundStyle(palette.textMuted)
             }

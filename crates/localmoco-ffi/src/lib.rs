@@ -9,11 +9,11 @@ use std::path::PathBuf;
 use std::ptr;
 
 use localmoco_core::{
-    ActiveAppContext, AudioFormat, AudioFrame, CleanupEngine, CleanupRequest, CleanupRoute,
-    CompatibilityStatus, CoreError, DictationSession, EnergyVad, FrameChunker, HybridCleanupEngine,
-    LanguagePreference, ModelInstallStatus, ModelStore, PrivacyPolicy, RuleBasedCleanupEngine,
-    TranscriptChunk, TranscriptionEngine, VadEngine, VadState, check_language_compatibility,
-    find_model, merge_vocabulary_hints,
+    ActiveAppContext, AudioFormat, AudioFrame, AudioFrontendConfig, CleanupEngine, CleanupRequest,
+    CleanupRoute, CompatibilityStatus, CoreError, DictationSession, EnergyVad, FrameChunker,
+    HybridCleanupEngine, LanguagePreference, ModelInstallStatus, ModelStore, PrivacyPolicy,
+    RuleBasedCleanupEngine, SilenceTimeoutTurnDetector, TranscriptChunk, TranscriptionEngine,
+    TurnDecision, check_language_compatibility, find_model, merge_vocabulary_hints,
 };
 
 #[cfg(test)]
@@ -80,13 +80,12 @@ impl TranscriptionEngine for BufferingStubAsr {
 pub struct LocalmocoSessionHandle {
     session: DictationSession<BufferingStubAsr, HybridCleanupEngine<RuleBasedCleanupEngine>>,
     chunker: FrameChunker,
-    vad: EnergyVad,
+    frontend: AudioFrontendConfig,
 }
 
 impl LocalmocoSessionHandle {
     fn reset_audio(&mut self) {
         self.chunker = FrameChunker::new(default_sample_rate_hz(), DEFAULT_FRAME_MS);
-        self.vad.reset();
     }
 }
 
@@ -279,7 +278,7 @@ pub extern "C" fn localmoco_session_new() -> *mut LocalmocoSessionHandle {
                 PrivacyPolicy::default(),
             ),
             chunker: FrameChunker::new(default_sample_rate_hz(), DEFAULT_FRAME_MS),
-            vad: EnergyVad::default(),
+            frontend: AudioFrontendConfig::default(),
         };
         Box::into_raw(Box::new(handle))
     }))
@@ -303,7 +302,55 @@ pub unsafe extern "C" fn localmoco_session_free(handle: *mut LocalmocoSessionHan
     }));
 }
 
-/// Transitions `Idle -> Recording` on the given session handle.
+/// Configures the Stage-0 audio frontend parameters on an idle session handle.
+///
+/// Immediately updates `EnergyVad` sensitivity and `SilenceTimeoutTurnDetector` timeout, and
+/// records the user's Clear Voice / Neural VAD / Smart Turn preferences for the ONNX backend.
+/// Returns `false` if `handle` is null, `vad_sensitivity` is non-finite, or a session is active.
+///
+/// # Safety
+/// `handle` must be null or a live, exclusively accessed [`LocalmocoSessionHandle`].
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn localmoco_session_configure_frontend(
+    handle: *mut LocalmocoSessionHandle,
+    clear_voice_enabled: bool,
+    neural_vad_enabled: bool,
+    smart_turn_enabled: bool,
+    vad_sensitivity: f32,
+    silence_timeout_ms: u64,
+) -> bool {
+    catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: Caller guarantees `handle` is valid and exclusively accessed on one thread.
+        let Some(state) = (unsafe { handle.as_mut() }) else {
+            return false;
+        };
+        if state.session.state() != localmoco_core::SessionState::Idle
+            || !vad_sensitivity.is_finite()
+        {
+            return false;
+        }
+        let clamped_sensitivity = vad_sensitivity.clamp(0.0, 1.0);
+        state.frontend.clear_voice_enabled = clear_voice_enabled;
+        state.frontend.neural_vad_enabled = neural_vad_enabled;
+        state.frontend.smart_turn_enabled = smart_turn_enabled;
+        state.frontend.vad_sensitivity = clamped_sensitivity;
+        state.frontend.silence_timeout_ms = silence_timeout_ms;
+        state
+            .session
+            .set_vad(EnergyVad::new(clamped_sensitivity, 6));
+        state
+            .session
+            .set_turn_detector(SilenceTimeoutTurnDetector::new(
+                silence_timeout_ms,
+                SilenceTimeoutTurnDetector::DEFAULT_MIN_SPEECH_MS,
+            ));
+        true
+    }))
+    .unwrap_or(false)
+}
+
+/// Transitions `Idle -> Recording` on the given session handle (Push-to-Talk mode).
 ///
 /// # Safety
 /// `handle` must be null or a live, exclusively accessed [`LocalmocoSessionHandle`].
@@ -316,6 +363,37 @@ pub unsafe extern "C" fn localmoco_session_start(
     app_name: *const c_char,
     surrounding_text: *const c_char,
     lang_mode: u8,
+) -> bool {
+    // SAFETY: Caller guarantees pointer invariants matching `start_session_internal`.
+    unsafe { start_session_internal(handle, app_id, app_name, surrounding_text, lang_mode, false) }
+}
+
+/// Transitions `Idle -> Recording` in Hands-Free mode (`2× Right ⌘`) with end-of-turn detection.
+///
+/// # Safety
+/// `handle` must be null or a live, exclusively accessed [`LocalmocoSessionHandle`].
+/// String pointers must each be null or valid NUL-terminated C strings.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn localmoco_session_start_hands_free(
+    handle: *mut LocalmocoSessionHandle,
+    app_id: *const c_char,
+    app_name: *const c_char,
+    surrounding_text: *const c_char,
+    lang_mode: u8,
+) -> bool {
+    // SAFETY: Caller guarantees pointer invariants matching `start_session_internal`.
+    unsafe { start_session_internal(handle, app_id, app_name, surrounding_text, lang_mode, true) }
+}
+
+#[allow(unsafe_code)]
+unsafe fn start_session_internal(
+    handle: *mut LocalmocoSessionHandle,
+    app_id: *const c_char,
+    app_name: *const c_char,
+    surrounding_text: *const c_char,
+    lang_mode: u8,
+    hands_free: bool,
 ) -> bool {
     catch_unwind(AssertUnwindSafe(|| {
         // SAFETY: Caller guarantees `handle` is valid and exclusively accessed on one thread.
@@ -333,12 +411,17 @@ pub unsafe extern "C" fn localmoco_session_start(
 
         state.reset_audio();
         state.session.set_language(decode_language_mode(lang_mode));
-        state.session.start(context).is_ok()
+        if hands_free {
+            state.session.start_hands_free(context).is_ok()
+        } else {
+            state.session.start(context).is_ok()
+        }
     }))
     .unwrap_or(false)
 }
 
-/// Ingests 16 kHz mono float32 PCM samples through `FrameChunker -> EnergyVad -> DictationSession`.
+/// Ingests 16 kHz mono float32 PCM samples through `FrameChunker -> DictationSession`
+/// (Stage-0 `AudioEnhancer -> VadEngine -> TurnDetector -> TranscriptionEngine`).
 ///
 /// # Safety
 /// `handle` must be null or a live, exclusively accessed [`LocalmocoSessionHandle`].
@@ -351,7 +434,50 @@ pub unsafe extern "C" fn localmoco_session_push_audio(
     samples: *const f32,
     len: usize,
 ) -> bool {
+    // SAFETY: Caller guarantees pointer invariants matching `localmoco_session_push_audio_with_turn`.
+    unsafe {
+        localmoco_session_push_audio_with_turn(
+            handle,
+            samples,
+            len,
+            ptr::null_mut(),
+            ptr::null_mut(),
+        )
+    }
+}
+
+/// Ingests 16 kHz mono float32 PCM samples and reports Hands-Free turn-completion status.
+///
+/// Always initializes `*out_turn_complete = false` and `*out_turn_probability = 0.0` when non-null.
+///
+/// # Safety
+/// `handle` must be null or a live, exclusively accessed [`LocalmocoSessionHandle`].
+/// When `len > 0`, `samples` must be non-null, aligned to `align_of::<f32>()`, point to `len`
+/// readable initialized `f32` values, and satisfy `len * size_of::<f32>() <= isize::MAX`.
+/// Any non-null output pointer must be valid and writable.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn localmoco_session_push_audio_with_turn(
+    handle: *mut LocalmocoSessionHandle,
+    samples: *const f32,
+    len: usize,
+    out_turn_complete: *mut bool,
+    out_turn_probability: *mut f32,
+) -> bool {
     catch_unwind(AssertUnwindSafe(|| {
+        if !out_turn_complete.is_null() {
+            // SAFETY: Caller guarantees `out_turn_complete` is writable when non-null.
+            unsafe {
+                *out_turn_complete = false;
+            }
+        }
+        if !out_turn_probability.is_null() {
+            // SAFETY: Caller guarantees `out_turn_probability` is writable when non-null.
+            unsafe {
+                *out_turn_probability = 0.0;
+            }
+        }
+
         // SAFETY: Caller guarantees `handle` is valid and exclusively accessed.
         let Some(state) = (unsafe { handle.as_mut() }) else {
             return false;
@@ -363,13 +489,32 @@ pub unsafe extern "C" fn localmoco_session_push_audio(
             return false;
         }
 
+        let mut any_complete = false;
+        let mut latest_prob = 0.0_f32;
         // SAFETY: Caller guarantees `samples` is properly aligned and readable for `len` `f32` elements.
         let slice = unsafe { std::slice::from_raw_parts(samples, len) };
         for frame in state.chunker.push_samples(slice) {
-            if state.vad.classify(&frame) == VadState::Speech
-                && state.session.push_audio(&frame).is_err()
-            {
+            let Ok(step) = state.session.push_audio_step(&frame) else {
                 return false;
+            };
+            if let Some(decision) = step.turn_decision {
+                latest_prob = decision.completion_probability();
+                if matches!(decision, TurnDecision::Complete { .. }) {
+                    any_complete = true;
+                }
+            }
+        }
+
+        if !out_turn_complete.is_null() {
+            // SAFETY: Caller guarantees `out_turn_complete` is writable when non-null.
+            unsafe {
+                *out_turn_complete = any_complete;
+            }
+        }
+        if !out_turn_probability.is_null() {
+            // SAFETY: Caller guarantees `out_turn_probability` is writable when non-null.
+            unsafe {
+                *out_turn_probability = latest_prob;
             }
         }
         true
@@ -407,7 +552,6 @@ pub unsafe extern "C" fn localmoco_session_finish(
         };
 
         if let Some(tail) = state.chunker.flush()
-            && state.vad.classify(&tail) == VadState::Speech
             && state.session.push_audio(&tail).is_err()
         {
             state.session.cancel();
@@ -1138,5 +1282,75 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn c_abi_stage0_frontend_config_and_hands_free_turn_detection() {
+        let handle = localmoco_session_new();
+        assert!(!handle.is_null());
+
+        let app_id = CString::new("com.todesktop.cursor").expect("cstring");
+        let app_name = CString::new("Cursor").expect("cstring");
+        let speech = vec![0.25_f32; 4_800]; // 300 ms voiced
+        let short_silence = vec![0.0_f32; 3_200]; // 200 ms silence
+        let full_silence = vec![0.0_f32; 9_600]; // 600 ms silence
+        let mut turn_complete = true;
+        let mut turn_prob = -1.0_f32;
+
+        unsafe {
+            assert!(!localmoco_session_configure_frontend(
+                handle,
+                true,
+                true,
+                true,
+                f32::NAN,
+                600,
+            ));
+            assert!(localmoco_session_configure_frontend(
+                handle, true, true, true, 0.75, 600,
+            ));
+            assert!(localmoco_session_start_hands_free(
+                handle,
+                app_id.as_ptr(),
+                app_name.as_ptr(),
+                ptr::null(),
+                LANG_ENGLISH,
+            ));
+            // Configuring while active must fail cleanly.
+            assert!(!localmoco_session_configure_frontend(
+                handle, false, false, false, 0.5, 1_200,
+            ));
+            assert!(localmoco_session_push_audio_with_turn(
+                handle,
+                speech.as_ptr(),
+                speech.len(),
+                &raw mut turn_complete,
+                &raw mut turn_prob,
+            ));
+            assert!(!turn_complete);
+
+            assert!(localmoco_session_push_audio_with_turn(
+                handle,
+                short_silence.as_ptr(),
+                short_silence.len(),
+                &raw mut turn_complete,
+                &raw mut turn_prob,
+            ));
+            assert!(!turn_complete);
+
+            assert!(localmoco_session_push_audio_with_turn(
+                handle,
+                full_silence.as_ptr(),
+                full_silence.len(),
+                &raw mut turn_complete,
+                &raw mut turn_prob,
+            ));
+            assert!(turn_complete);
+            assert!((turn_prob - 1.0).abs() < f32::EPSILON);
+
+            localmoco_session_cancel(handle);
+            localmoco_session_free(handle);
+        }
     }
 }

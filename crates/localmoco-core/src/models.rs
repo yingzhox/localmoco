@@ -4,11 +4,30 @@ use std::fmt::Write as _;
 
 use crate::error::CoreError;
 
-/// Whether a model performs speech recognition or post-processing transcript cleanup.
+/// Pipeline role performed by a catalog model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModelKind {
+    /// Real-time speech enhancement / noise suppression upstream of VAD and ASR.
+    AudioEnhancement,
+    /// Neural voice activity detection gating audio frames into ASR.
+    VoiceActivity,
+    /// Semantic end-of-turn detection used in Hands-Free (`2× Right ⌘`) mode.
+    TurnDetection,
+    /// Streaming or offline speech recognition.
     Asr,
+    /// Post-processing transcript cleanup.
     CleanupLlm,
+}
+
+impl ModelKind {
+    /// Returns `true` for Stage-0 audio frontend models running upstream of ASR.
+    #[must_use]
+    pub const fn is_audio_frontend(self) -> bool {
+        matches!(
+            self,
+            Self::AudioEnhancement | Self::VoiceActivity | Self::TurnDetection
+        )
+    }
 }
 
 /// Underlying inference runtime used to execute a model.
@@ -185,7 +204,110 @@ const MULTILINGUAL_CORE_LANGS: &[&str] = &[
     "en", "zh", "ja", "ko", "es", "fr", "de", "it", "pt", "ru", "ar", "hi",
 ];
 
+/// 23 languages supported by `pipecat-ai/smart-turn-v3` (`smart-turn-v3.2-cpu.onnx`).
+const SMART_TURN_V3_LANGS: &[&str] = &[
+    "ar", "bn", "zh", "da", "nl", "de", "en", "fi", "fr", "hi", "id", "it", "ja", "ko", "mr", "no",
+    "pl", "pt", "ru", "es", "tr", "uk", "vi",
+];
+
 const BUILTIN_MODELS: &[ModelDescriptor] = &[
+    // --- Stage-0 Audio Frontend (Clear Voice, Neural VAD, Semantic Smart Turn) ---
+    ModelDescriptor {
+        id: "gtcrn-denoise",
+        display_name: "GTCRN Clear Voice (16 kHz Streaming)",
+        kind: ModelKind::AudioEnhancement,
+        runtime: ModelRuntime::OnnxOrt,
+        language_capability: LanguageCapability::LanguageAgnostic,
+        supports_streaming: true,
+        // ~48.2K parameters (<1M).
+        param_count_millions: 0,
+        // Verified `gtcrn_simple.onnx` (535,638 B / 0.54 MB; rounded up so ModelStore treats it as downloadable).
+        download_size_mb: 1,
+        // Measured Apple M4 Pro isolated phys_footprint delta (ONNX Runtime CPU).
+        active_ram_mb: 7,
+        // Measured Apple M4 Pro p50 per 16 ms hop: 0.41 ms (p95 0.49 ms, RTF 0.029).
+        typical_latency_ms: 1,
+        license: "MIT",
+        sha256: Some("e77603ac0c23dac3227dd2d7135b3a585cbee2679048aecfa886657d3ae1b534"),
+        metrics: Some(ModelMetrics {
+            quality_score: 4,
+            speed_score: 5,
+            quality_label: "-14.5pp WER",
+            source: MetricSource::Measured,
+        }),
+    },
+    ModelDescriptor {
+        id: "deepfilternet3",
+        display_name: "DeepFilterNet3 (48 kHz Split ONNX)",
+        kind: ModelKind::AudioEnhancement,
+        runtime: ModelRuntime::OnnxOrt,
+        language_capability: LanguageCapability::LanguageAgnostic,
+        supports_streaming: true,
+        param_count_millions: 2,
+        // Verified `DeepFilterNet3_onnx.tar.gz` (7,983,136 B / 7.98 MB; 8.59 MB extracted FP32).
+        download_size_mb: 8,
+        // Measured Apple M4 Pro isolated phys_footprint delta (enc + erb_dec + df_dec FP32).
+        active_ram_mb: 21,
+        // Measured Apple M4 Pro p50 per 10 ms hop (`S=1`): 0.22 ms (p95 0.29 ms, RTF 0.023).
+        typical_latency_ms: 1,
+        license: "MIT/Apache-2.0",
+        sha256: Some("c94d91f70911001c946e0fabb4aa9adc37045f45a03b56008cb0c8244cb63616"),
+        metrics: Some(ModelMetrics {
+            quality_score: 5,
+            speed_score: 5,
+            quality_label: "-44dB floor",
+            source: MetricSource::Measured,
+        }),
+    },
+    ModelDescriptor {
+        id: "silero-vad-v6",
+        display_name: "Silero VAD v6.3 (16 kHz Neural)",
+        kind: ModelKind::VoiceActivity,
+        runtime: ModelRuntime::OnnxOrt,
+        language_capability: LanguageCapability::LanguageAgnostic,
+        supports_streaming: true,
+        // ~260K parameters (<1M).
+        param_count_millions: 0,
+        // Verified `snakers4/silero-vad` tag `v6.3` `silero_vad.onnx` (2,204,103 B / 2.20 MB).
+        download_size_mb: 2,
+        // Measured Apple M4 Pro isolated phys_footprint delta.
+        active_ram_mb: 12,
+        // Measured Apple M4 Pro p50 per 32 ms chunk: 0.062 ms (p95 0.070 ms, RTF 0.002).
+        typical_latency_ms: 1,
+        license: "MIT",
+        sha256: Some("f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31"),
+        metrics: Some(ModelMetrics {
+            quality_score: 5,
+            speed_score: 5,
+            quality_label: "0.92 F1",
+            source: MetricSource::Measured,
+        }),
+    },
+    ModelDescriptor {
+        id: "smart-turn-v3",
+        display_name: "Smart Turn v3.2 (INT8 CPU)",
+        kind: ModelKind::TurnDetection,
+        runtime: ModelRuntime::OnnxOrt,
+        language_capability: LanguageCapability::Multilingual {
+            languages: SMART_TURN_V3_LANGS,
+        },
+        supports_streaming: false,
+        param_count_millions: 8,
+        // Verified `smart-turn-v3.2-cpu.onnx` (8,679,182 B / 8.68 MB INT8 ONNX).
+        download_size_mb: 9,
+        // Measured Apple M4 Pro isolated phys_footprint delta (shared ORT arena covers GTCRN+Silero too: 45 MB combined).
+        active_ram_mb: 45,
+        // Measured Apple M4 Pro p50 total: ~17 ms (10.9-12.5 ms ORT @ 4 threads + 4.4 ms mel FE; 36 ms ORT @ 1t).
+        typical_latency_ms: 17,
+        license: "BSD-2-Clause",
+        sha256: Some("2bb026316b14a660486a75b1733cd3fbab8c2fd0314dc9af7be49f8cca967e4f"),
+        metrics: Some(ModelMetrics {
+            quality_score: 4,
+            speed_score: 4,
+            quality_label: "0.80 F1",
+            source: MetricSource::Measured,
+        }),
+    },
     // --- Streaming & Local ASR (<500 MB Active RAM Tier) ---
     ModelDescriptor {
         id: "apple-speech-analyzer",
@@ -1075,5 +1197,57 @@ mod tests {
         let qwen_asr = find_model("qwen3-asr-streaming").expect("qwen3-asr exists");
         assert_eq!(qwen_asr.memory_tier(), MemoryTier::HighRam);
         assert!(!qwen_asr.meets_ram_target());
+    }
+
+    #[test]
+    fn stage0_audio_frontend_models_are_pinned_permissive_and_within_budget() {
+        let gtcrn = find_model("gtcrn-denoise").expect("gtcrn exists");
+        let df3 = find_model("deepfilternet3").expect("deepfilternet3 exists");
+        let silero = find_model("silero-vad-v6").expect("silero exists");
+        let smart_turn = find_model("smart-turn-v3").expect("smart-turn exists");
+
+        assert_eq!(gtcrn.kind, ModelKind::AudioEnhancement);
+        assert_eq!(df3.kind, ModelKind::AudioEnhancement);
+        assert_eq!(silero.kind, ModelKind::VoiceActivity);
+        assert_eq!(smart_turn.kind, ModelKind::TurnDetection);
+
+        for model in [gtcrn, df3, silero, smart_turn] {
+            assert!(model.kind.is_audio_frontend());
+            assert!(model.download_size_mb > 0);
+            assert!(model.sha256.is_some());
+            assert!(model.meets_ram_target());
+            assert!(model.meets_latency_target());
+            assert!(matches!(
+                model.license,
+                "MIT" | "MIT/Apache-2.0" | "Apache-2.0" | "BSD-2-Clause"
+            ));
+            let metrics = model.metrics.expect("measured metrics present");
+            assert_eq!(metrics.source, MetricSource::Measured);
+        }
+
+        // Default Stage-0 stack (GTCRN + Silero VAD v6 + Smart Turn v3) stays compact (<= 18 MB).
+        let stack_mb =
+            gtcrn.download_size_mb + silero.download_size_mb + smart_turn.download_size_mb;
+        assert!(stack_mb <= 18, "Stage-0 stack too large: {stack_mb} MB");
+
+        // Smart Turn v3 supports EN and ZH individually and flags EN+ZH code-switching as Limited.
+        assert_eq!(
+            check_language_compatibility(smart_turn, &LanguagePreference::Single("en".into())),
+            CompatibilityStatus::Compatible
+        );
+        assert_eq!(
+            check_language_compatibility(smart_turn, &LanguagePreference::Single("zh".into())),
+            CompatibilityStatus::Compatible
+        );
+        assert!(matches!(
+            check_language_compatibility(
+                smart_turn,
+                &LanguagePreference::CodeSwitch {
+                    primary: "zh".into(),
+                    secondary: vec!["en".into()],
+                }
+            ),
+            CompatibilityStatus::Limited { .. }
+        ));
     }
 }

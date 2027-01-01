@@ -16,7 +16,10 @@ pub mod pipeline;
 pub mod wav;
 
 pub use audio::{AudioFormat, AudioFrame, EnergyVad, FrameChunker, VadEngine, VadState};
-pub use cleanup::{HybridCleanupEngine, RuleBasedCleanupEngine};
+pub use cleanup::{
+    AppTone, CleanupPrompt, HybridCleanupEngine, RuleBasedCleanupEngine,
+    STATIC_CLEANUP_SYSTEM_PROMPT, build_cleanup_prompt, infer_app_tone,
+};
 pub use config::{AppConfig, ConfigDiagnostic, DiagnosticSeverity, HudPlacement};
 pub use context::{
     ActiveAppContext, PrivacyPolicy, extract_window_vocabulary_hints, merge_vocabulary_hints,

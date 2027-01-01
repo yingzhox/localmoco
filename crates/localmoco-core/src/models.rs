@@ -283,7 +283,37 @@ const BUILTIN_MODELS: &[ModelDescriptor] = &[
         license: "Apache-2.0",
         sha256: None,
     },
-    // --- Local Cleanup LLMs ---
+    // --- Local Cleanup LLMs (Specialized Dictation Cleaners + General Sub-1B) ---
+    ModelDescriptor {
+        id: "openvoice-cleanup-0.6b",
+        display_name: "OpenVoice Cleanup (Qwen3 0.6B Q4)",
+        kind: ModelKind::CleanupLlm,
+        runtime: ModelRuntime::LlamaCpp,
+        language_capability: LanguageCapability::CodeSwitching {
+            languages: MULTILINGUAL_CORE_LANGS,
+        },
+        supports_streaming: false,
+        param_count_millions: 600,
+        download_size_mb: 450,
+        active_ram_mb: 480,
+        typical_latency_ms: 150,
+        license: "Apache-2.0",
+        sha256: None,
+    },
+    ModelDescriptor {
+        id: "s1-mini-q4",
+        display_name: "S1-mini by Superwhisper (0.6B Q4)",
+        kind: ModelKind::CleanupLlm,
+        runtime: ModelRuntime::LlamaCpp,
+        language_capability: LanguageCapability::EnglishOnly,
+        supports_streaming: false,
+        param_count_millions: 600,
+        download_size_mb: 462,
+        active_ram_mb: 480,
+        typical_latency_ms: 145,
+        license: "Apache-2.0 (S1-mini)",
+        sha256: None,
+    },
     ModelDescriptor {
         id: "qwen3-0.6b-q4",
         display_name: "Qwen 3 0.6B (Q4)",
@@ -827,6 +857,13 @@ mod tests {
         let apple = find_model("apple-speech-analyzer").expect("apple speech analyzer exists");
         assert_eq!(apple.download_size_mb, 0);
         assert_eq!(apple.language_capability, LanguageCapability::EnglishOnly);
+
+        let openvoice = find_model("openvoice-cleanup-0.6b").expect("openvoice exists");
+        let s1_mini = find_model("s1-mini-q4").expect("s1-mini exists");
+        assert!(openvoice.active_ram_mb < 500);
+        assert!(s1_mini.active_ram_mb < 500);
+        assert_eq!(openvoice.license, "Apache-2.0");
+        assert_eq!(s1_mini.language_capability, LanguageCapability::EnglishOnly);
 
         let qwen06 = find_model("qwen3-0.6b-q4").expect("qwen3-0.6b exists");
         let lfm700 = find_model("lfm2-700m-q4").expect("lfm2-700m exists");

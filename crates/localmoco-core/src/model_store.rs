@@ -66,8 +66,17 @@ impl ModelStore {
         }
 
         let path = self.model_path(descriptor.id)?;
-        let Ok(meta) = fs::metadata(&path) else {
-            return Ok(ModelInstallStatus::Missing);
+        let meta = match fs::metadata(&path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(ModelInstallStatus::Missing);
+            }
+            Err(err) => {
+                return Err(CoreError::EngineFailure(format!(
+                    "failed to inspect `{}`: {err}",
+                    path.display()
+                )));
+            }
         };
         if !meta.is_file() {
             return Ok(ModelInstallStatus::Missing);
@@ -93,15 +102,18 @@ impl ModelStore {
 
     /// Streams model bytes from `reader` into a staging file while computing SHA-256 on the fly.
     ///
-    /// Atomically promotes the staged file into `<root_dir>/<model_id>/model.bin` only if
-    /// streaming succeeds and the digest matches `expected_sha256.or(descriptor.sha256)` when set.
-    /// Removes the staging file on any I/O or checksum failure.
+    /// Resolves and requires an authoritative SHA-256 digest before touching disk: a catalog pin
+    /// (`descriptor.sha256`) is always authoritative when present, and downloadable weights are
+    /// never promoted without checksum verification. Atomically promotes into
+    /// `<root_dir>/<model_id>/model.bin` only after verification succeeds, removing the staging
+    /// file on any I/O or checksum failure.
     pub fn install_from_reader<R: Read>(
         &self,
         descriptor: &ModelDescriptor,
         mut reader: R,
         expected_sha256: Option<&str>,
     ) -> Result<PathBuf, CoreError> {
+        let authoritative_sha256 = resolve_expected_sha256(descriptor, expected_sha256)?;
         let model_dir = self.model_dir(descriptor.id)?;
         fs::create_dir_all(&model_dir).map_err(|err| {
             CoreError::EngineFailure(format!(
@@ -151,15 +163,12 @@ impl ModelStore {
             }
         };
 
-        if let Some(expected) = expected_sha256.or(descriptor.sha256) {
-            let expected_lower = expected.trim().to_ascii_lowercase();
-            if actual_sha256 != expected_lower {
-                let _ = fs::remove_file(&staging_path);
-                return Err(CoreError::ChecksumMismatch {
-                    expected: expected_lower,
-                    actual: actual_sha256,
-                });
-            }
+        if actual_sha256 != authoritative_sha256 {
+            let _ = fs::remove_file(&staging_path);
+            return Err(CoreError::ChecksumMismatch {
+                expected: authoritative_sha256,
+                actual: actual_sha256,
+            });
         }
 
         if let Err(err) = fs::rename(&staging_path, &final_path) {
@@ -212,6 +221,41 @@ impl ModelStore {
         }
         Ok(self.root_dir.join(model_id))
     }
+}
+
+fn resolve_expected_sha256(
+    descriptor: &ModelDescriptor,
+    caller_sha256: Option<&str>,
+) -> Result<String, CoreError> {
+    if let Some(pinned) = descriptor.sha256 {
+        let pinned_lower = pinned.trim().to_ascii_lowercase();
+        if let Some(caller) = caller_sha256 {
+            let caller_lower = caller.trim().to_ascii_lowercase();
+            if caller_lower != pinned_lower {
+                return Err(CoreError::ChecksumMismatch {
+                    expected: pinned_lower,
+                    actual: caller_lower,
+                });
+            }
+        }
+        return Ok(pinned_lower);
+    }
+
+    if let Some(caller) = caller_sha256 {
+        let caller_lower = caller.trim().to_ascii_lowercase();
+        if caller_lower.len() == 64 && caller_lower.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Ok(caller_lower);
+        }
+        return Err(CoreError::ChecksumMismatch {
+            expected: "64-character hex SHA-256 digest".to_string(),
+            actual: caller_lower,
+        });
+    }
+
+    Err(CoreError::EngineFailure(format!(
+        "refusing to install `{}` without an expected SHA-256 checksum",
+        descriptor.id
+    )))
 }
 
 fn is_safe_model_id(model_id: &str) -> bool {
@@ -294,9 +338,20 @@ mod tests {
         let payload = b"synthetic-parakeet-weights-payload";
         let digest = sha256_hex(payload);
 
+        // Rejects installing without any expected checksum (never promotes unverified bytes).
+        let unverified_err = store
+            .install_from_reader(parakeet, &payload[..], None)
+            .expect_err("unverified install must fail");
+        assert!(matches!(unverified_err, CoreError::EngineFailure(_)));
+        assert_eq!(
+            store.status(parakeet).expect("status"),
+            ModelInstallStatus::Missing
+        );
+
         // Wrong checksum must fail and leave no file behind.
+        let wrong_digest = "0".repeat(64);
         let err = store
-            .install_from_reader(parakeet, &payload[..], Some("0000"))
+            .install_from_reader(parakeet, &payload[..], Some(&wrong_digest))
             .expect_err("checksum mismatch");
         assert!(matches!(err, CoreError::ChecksumMismatch { .. }));
         assert_eq!(
@@ -342,6 +397,13 @@ mod tests {
             sha256: Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"), // sha256("abc")
         };
 
+        // A catalog pin is authoritative and cannot be overridden by a conflicting caller digest.
+        let other_digest = sha256_hex(b"other");
+        let conflict = store
+            .install_from_reader(&pinned, &b"other"[..], Some(&other_digest))
+            .expect_err("catalog pin must override caller digest");
+        assert!(matches!(conflict, CoreError::ChecksumMismatch { .. }));
+
         let path = store
             .install_from_reader(&pinned, &b"abc"[..], None)
             .expect("install pinned");
@@ -355,6 +417,21 @@ mod tests {
             store.status(&pinned).expect("corrupted"),
             ModelInstallStatus::Corrupted { .. }
         ));
+    }
+
+    #[test]
+    fn status_propagates_non_not_found_io_errors() {
+        let dir = TempDirGuard::new("io-err");
+        let store = ModelStore::new(dir.0.clone());
+        let parakeet = find_model("parakeet-redux-coreml").expect("parakeet");
+
+        // Place a regular file where the model directory should be so statting `<file>/model.bin`
+        // fails with a non-NotFound I/O error (`ENOTDIR`) instead of falsely reporting `Missing`.
+        fs::write(dir.0.join(parakeet.id), b"not-a-directory").expect("write blocking file");
+        let err = store
+            .status(parakeet)
+            .expect_err("non-NotFound error must propagate");
+        assert!(matches!(err, CoreError::EngineFailure(_)));
     }
 
     #[test]

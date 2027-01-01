@@ -38,6 +38,11 @@ enum LanguageModeOption: String, CaseIterable, Identifiable, Sendable {
     case codeSwitchZhEn = "Code-Switching (EN + 中文)"
 
     var id: String { rawValue }
+
+    /// Whether a live on-device ASR backend currently supports this language mode.
+    var isLiveBackendAvailable: Bool {
+        self == .english
+    }
 }
 
 enum ModelLanguageTag: String, Sendable {

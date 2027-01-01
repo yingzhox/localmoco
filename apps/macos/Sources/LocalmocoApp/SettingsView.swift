@@ -220,15 +220,17 @@ struct SettingsView: View {
                 }
                 settingRow(
                     "Language Mode",
-                    subtitle: "Controls ASR compatibility and code-switching preservation.",
+                    subtitle: "Built-in Apple on-device speech supports English (en-US). Multilingual & EN + 中文 unlock with Qwen3-ASR.",
                     palette: palette
                 ) {
+                    let availableModes = LanguageModeOption.allCases.filter(\.isLiveBackendAvailable)
                     Picker("", selection: $appState.languageMode) {
-                        ForEach(LanguageModeOption.allCases) { mode in
+                        ForEach(availableModes) { mode in
                             Text(mode.rawValue).tag(mode)
                         }
                     }
                     .labelsHidden()
+                    .disabled(availableModes.count <= 1)
                     .frame(width: 195)
                 }
             }
@@ -477,6 +479,13 @@ struct SettingsView: View {
                     status: permissions.microphone,
                     palette: palette,
                     action: { permissions.requestMicrophone() }
+                )
+                permissionRow(
+                    "Speech Recognition",
+                    detail: "100% on-device live streaming ASR",
+                    status: permissions.speechRecognition,
+                    palette: palette,
+                    action: { permissions.requestSpeechRecognition() }
                 )
                 permissionRow(
                     "Accessibility",

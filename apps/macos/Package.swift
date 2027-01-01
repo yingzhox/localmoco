@@ -22,6 +22,10 @@ let fallbackStaticLib = repoRoot
 let staticLibPath = FileManager.default.fileExists(atPath: primaryStaticLib)
     ? primaryStaticLib
     : (FileManager.default.fileExists(atPath: fallbackStaticLib) ? fallbackStaticLib : primaryStaticLib)
+let swiftPMInfoPlistPath = packageDir
+    .appendingPathComponent("Resources")
+    .appendingPathComponent("SwiftPM-Info.plist")
+    .path
 
 let package = Package(
     name: "LocalmocoApp",
@@ -42,7 +46,13 @@ let package = Package(
             dependencies: ["CLocalmocoFFI"],
             path: "Sources/LocalmocoApp",
             linkerSettings: [
-                .unsafeFlags([staticLibPath]),
+                .unsafeFlags([
+                    staticLibPath,
+                    "-Xlinker", "-sectcreate",
+                    "-Xlinker", "__TEXT",
+                    "-Xlinker", "__info_plist",
+                    "-Xlinker", swiftPMInfoPlistPath,
+                ]),
             ]
         ),
     ]

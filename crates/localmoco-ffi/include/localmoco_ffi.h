@@ -118,8 +118,14 @@ bool localmoco_model_remove(
     char **out_error
 );
 
-/* Returns total bytes occupied by installed model weights under `cache_dir`. */
-uint64_t localmoco_model_cache_total_bytes(const char *cache_dir);
+/* Computes total bytes occupied by installed model weights under `cache_dir`.
+ * Writes 0 on missing/empty cache and returns true; returns false and writes `*out_error`
+ * (must be freed) when `cache_dir` is invalid or unreadable. */
+bool localmoco_model_cache_total_bytes(
+    const char *cache_dir,
+    uint64_t *out_bytes,
+    char **out_error
+);
 
 /* Runs a raw transcript through `localmoco-core`'s cleanup & privacy routing policy.
  * `*out_cleaned` is an owned UTF-8 string that must be freed with `localmoco_string_free`. */

@@ -8,11 +8,15 @@ import Observation
 @Observable
 final class ModelCacheManager {
     var statuses: [String: LocalmocoCore.ModelCacheStatus] = [:]
-    var totalCacheBytes: UInt64 = 0
+    var totalCacheBytes: UInt64? = 0
     var busyModelIDs: Set<String> = []
     var lastErrorMessage: String?
+    @ObservationIgnored private var refreshGeneration: UInt64 = 0
 
     var formattedTotalCacheSize: String {
+        guard let totalCacheBytes else {
+            return "Unavailable"
+        }
         if totalCacheBytes == 0 {
             return "0 MB"
         }
@@ -23,17 +27,31 @@ final class ModelCacheManager {
     }
 
     func refresh(modelIDs: [String]) async {
+        refreshGeneration &+= 1
+        let generation = refreshGeneration
         let cacheDir = LocalmocoCore.defaultModelCacheDirectory
-        let (nextStatuses, nextTotal) = await Task.detached(priority: .utility) {
-            var map: [String: LocalmocoCore.ModelCacheStatus] = [:]
-            for id in modelIDs {
-                map[id] = LocalmocoCore.modelCacheStatus(modelID: id, cacheDir: cacheDir)
-            }
-            let total = LocalmocoCore.totalModelCacheBytes(cacheDir: cacheDir)
-            return (map, total)
-        }.value
+
+        let (nextStatuses, nextTotal, inspectError): ([String: LocalmocoCore.ModelCacheStatus], UInt64?, String?) =
+            await Task.detached(priority: .utility) {
+                var map: [String: LocalmocoCore.ModelCacheStatus] = [:]
+                for id in modelIDs {
+                    map[id] = LocalmocoCore.modelCacheStatus(modelID: id, cacheDir: cacheDir)
+                }
+                do {
+                    let total = try LocalmocoCore.totalModelCacheBytes(cacheDir: cacheDir)
+                    return (map, total, nil)
+                } catch {
+                    return (map, nil, error.localizedDescription)
+                }
+            }.value
+
+        // Ignore stale snapshots if a newer refresh (e.g. triggered by Remove) has already started.
+        guard generation == refreshGeneration else { return }
         statuses = nextStatuses
         totalCacheBytes = nextTotal
+        if let inspectError {
+            lastErrorMessage = inspectError
+        }
     }
 
     func remove(modelID: String, allModelIDs: [String]) async {

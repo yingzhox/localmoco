@@ -215,22 +215,55 @@ impl ModelStore {
         }
     }
 
-    /// Returns total bytes currently occupied by installed `model.bin` files under `root_dir`.
-    #[must_use]
-    pub fn total_cached_bytes(&self) -> u64 {
-        let Ok(entries) = fs::read_dir(&self.root_dir) else {
-            return 0;
+    /// Returns total bytes currently occupied by installed `model.bin` files under `root_dir`,
+    /// returning `Ok(0)` only when the cache directory is missing or empty and propagating
+    /// non-`NotFound` I/O errors.
+    pub fn try_total_cached_bytes(&self) -> Result<u64, CoreError> {
+        let entries = match fs::read_dir(&self.root_dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(err) => {
+                return Err(CoreError::EngineFailure(format!(
+                    "failed to inspect model cache dir `{}`: {err}",
+                    self.root_dir.display()
+                )));
+            }
         };
+
         let mut total = 0_u64;
-        for entry in entries.flatten() {
+        for entry_res in entries {
+            let entry = entry_res.map_err(|err| {
+                CoreError::EngineFailure(format!(
+                    "failed to read model cache entry in `{}`: {err}",
+                    self.root_dir.display()
+                ))
+            })?;
             let candidate = entry.path().join("model.bin");
-            if let Ok(meta) = fs::metadata(candidate)
-                && meta.is_file()
-            {
-                total = total.saturating_add(meta.len());
+            match fs::metadata(&candidate) {
+                Ok(meta) if meta.is_file() => {
+                    total = total.saturating_add(meta.len());
+                }
+                Ok(_) => {}
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) => {}
+                Err(err) => {
+                    return Err(CoreError::EngineFailure(format!(
+                        "failed to inspect `{}`: {err}",
+                        candidate.display()
+                    )));
+                }
             }
         }
-        total
+        Ok(total)
+    }
+
+    /// Best-effort convenience wrapper over [`Self::try_total_cached_bytes`].
+    #[must_use]
+    pub fn total_cached_bytes(&self) -> u64 {
+        self.try_total_cached_bytes().unwrap_or(0)
     }
 
     fn model_dir(&self, model_id: &str) -> Result<PathBuf, CoreError> {
@@ -245,6 +278,13 @@ fn resolve_expected_sha256(
     descriptor: &ModelDescriptor,
     caller_sha256: Option<&str>,
 ) -> Result<String, CoreError> {
+    if descriptor.download_size_mb == 0 {
+        return Err(CoreError::EngineFailure(format!(
+            "model `{}` is built-in and does not accept downloaded weights",
+            descriptor.id
+        )));
+    }
+
     if let Some(pinned) = descriptor.sha256 {
         let pinned_lower = pinned.trim().to_ascii_lowercase();
         if let Some(caller) = caller_sha256 {
@@ -409,6 +449,17 @@ mod tests {
                 size_bytes: payload.len() as u64,
             }
         );
+
+        // Built-in models must never accept file or reader installs.
+        let rules = find_model("rules-only").expect("rules-only");
+        assert!(matches!(
+            store.install_from_file(rules, &staged, Some(&digest)),
+            Err(CoreError::EngineFailure(_))
+        ));
+        assert!(matches!(
+            store.install_from_reader(rules, &payload[..], Some(&digest)),
+            Err(CoreError::EngineFailure(_))
+        ));
     }
 
     #[test]
@@ -466,6 +517,13 @@ mod tests {
             .status(parakeet)
             .expect_err("non-NotFound error must propagate");
         assert!(matches!(err, CoreError::EngineFailure(_)));
+
+        // Inspecting total bytes on a non-directory cache root must also propagate an error.
+        let bad_root_store = ModelStore::new(dir.0.join(parakeet.id));
+        assert!(matches!(
+            bad_root_store.try_total_cached_bytes(),
+            Err(CoreError::EngineFailure(_))
+        ));
     }
 
     #[test]

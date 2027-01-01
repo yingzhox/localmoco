@@ -124,6 +124,30 @@ unsafe fn c_str_to_string(ptr: *const c_char) -> Option<String> {
 }
 
 #[allow(unsafe_code)]
+unsafe fn c_str_to_path(ptr: *const c_char) -> Result<PathBuf, &'static str> {
+    if ptr.is_null() {
+        return Err("path is null");
+    }
+    // SAFETY: Caller guarantees `ptr` is a valid NUL-terminated C string for the duration of this call.
+    let cstr = unsafe { CStr::from_ptr(ptr) };
+    let bytes = cstr.to_bytes();
+    if bytes.is_empty() {
+        return Err("path is empty");
+    }
+    #[cfg(unix)]
+    {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        Ok(PathBuf::from(OsStr::from_bytes(bytes)))
+    }
+    #[cfg(not(unix))]
+    {
+        let text = cstr.to_str().map_err(|_| "path is not valid UTF-8")?;
+        Ok(PathBuf::from(text))
+    }
+}
+
+#[allow(unsafe_code)]
 unsafe fn write_owned_c_string(out: *mut *mut c_char, value: &str) {
     if out.is_null() {
         return;
@@ -467,8 +491,8 @@ pub unsafe extern "C" fn localmoco_model_cache_status(
             }
         }
 
-        // SAFETY: String pointers are null-checked inside `c_str_to_string`.
-        let Some(dir) = (unsafe { c_str_to_string(cache_dir) }) else {
+        // SAFETY: String pointers are null-checked inside `c_str_to_path` / `c_str_to_string`.
+        let Ok(dir) = (unsafe { c_str_to_path(cache_dir) }) else {
             return MODEL_UNKNOWN;
         };
         let Some(id) = (unsafe { c_str_to_string(model_id) }) else {
@@ -478,7 +502,7 @@ pub unsafe extern "C" fn localmoco_model_cache_status(
             return MODEL_UNKNOWN;
         };
 
-        let store = ModelStore::new(PathBuf::from(dir));
+        let store = ModelStore::new(dir);
         match store.status(descriptor) {
             Ok(ModelInstallStatus::BuiltIn) => MODEL_BUILTIN,
             Ok(ModelInstallStatus::Missing) => MODEL_MISSING,
@@ -522,18 +546,26 @@ pub unsafe extern "C" fn localmoco_model_install_file(
             }
         }
 
-        // SAFETY: String pointers are null-checked inside `c_str_to_string`.
-        let Some(dir) = (unsafe { c_str_to_string(cache_dir) }) else {
-            unsafe { write_owned_c_string(out_error, "cache directory is null") };
-            return false;
+        // SAFETY: String pointers are null-checked inside `c_str_to_path` / `c_str_to_string`.
+        let dir = match unsafe { c_str_to_path(cache_dir) } {
+            Ok(path) => path,
+            Err(reason) => {
+                unsafe { write_owned_c_string(out_error, &format!("invalid cache dir: {reason}")) };
+                return false;
+            }
         };
         let Some(id) = (unsafe { c_str_to_string(model_id) }) else {
             unsafe { write_owned_c_string(out_error, "model identifier is null") };
             return false;
         };
-        let Some(src) = (unsafe { c_str_to_string(source_file_path) }) else {
-            unsafe { write_owned_c_string(out_error, "source file path is null") };
-            return false;
+        let src = match unsafe { c_str_to_path(source_file_path) } {
+            Ok(path) => path,
+            Err(reason) => {
+                unsafe {
+                    write_owned_c_string(out_error, &format!("invalid source path: {reason}"));
+                }
+                return false;
+            }
         };
         let Some(descriptor) = find_model(&id) else {
             unsafe { write_owned_c_string(out_error, &format!("unknown model `{id}`")) };
@@ -541,8 +573,8 @@ pub unsafe extern "C" fn localmoco_model_install_file(
         };
         let expected = unsafe { c_str_to_string(expected_sha256) };
 
-        let store = ModelStore::new(PathBuf::from(dir));
-        match store.install_from_file(descriptor, &PathBuf::from(src), expected.as_deref()) {
+        let store = ModelStore::new(dir);
+        match store.install_from_file(descriptor, &src, expected.as_deref()) {
             Ok(_) => true,
             Err(err) => {
                 // SAFETY: `out_error` is null-checked inside `write_owned_c_string`.
@@ -584,17 +616,20 @@ pub unsafe extern "C" fn localmoco_model_remove(
             }
         }
 
-        // SAFETY: String pointers are null-checked inside `c_str_to_string`.
-        let Some(dir) = (unsafe { c_str_to_string(cache_dir) }) else {
-            unsafe { write_owned_c_string(out_error, "cache directory is null") };
-            return false;
+        // SAFETY: String pointers are null-checked inside `c_str_to_path` / `c_str_to_string`.
+        let dir = match unsafe { c_str_to_path(cache_dir) } {
+            Ok(path) => path,
+            Err(reason) => {
+                unsafe { write_owned_c_string(out_error, &format!("invalid cache dir: {reason}")) };
+                return false;
+            }
         };
         let Some(id) = (unsafe { c_str_to_string(model_id) }) else {
             unsafe { write_owned_c_string(out_error, "model identifier is null") };
             return false;
         };
 
-        let store = ModelStore::new(PathBuf::from(dir));
+        let store = ModelStore::new(dir);
         match store.remove(&id) {
             Ok(removed) => {
                 if !out_removed.is_null() {
@@ -617,21 +652,65 @@ pub unsafe extern "C" fn localmoco_model_remove(
     .unwrap_or(false)
 }
 
-/// Returns total bytes occupied by installed model weights under `cache_dir`.
+/// Computes total bytes occupied by installed model weights under `cache_dir`.
+///
+/// Writes `0` on missing/empty cache and returns `true`; returns `false` and writes an owned
+/// error string into `*out_error` when `cache_dir` is invalid or unreadable.
 ///
 /// # Safety
 /// `cache_dir` must be null or a valid NUL-terminated C string.
+/// `out_bytes` and `out_error`, when non-null, must be valid writable pointers; any non-null
+/// string written to `out_error` must be freed with [`localmoco_string_free`].
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn localmoco_model_cache_total_bytes(cache_dir: *const c_char) -> u64 {
+pub unsafe extern "C" fn localmoco_model_cache_total_bytes(
+    cache_dir: *const c_char,
+    out_bytes: *mut u64,
+    out_error: *mut *mut c_char,
+) -> bool {
     catch_unwind(AssertUnwindSafe(|| {
-        // SAFETY: `cache_dir` is null-checked inside `c_str_to_string`.
-        let Some(dir) = (unsafe { c_str_to_string(cache_dir) }) else {
-            return 0;
+        if !out_bytes.is_null() {
+            // SAFETY: Caller guarantees `out_bytes` is writable when non-null.
+            unsafe {
+                *out_bytes = 0;
+            }
+        }
+        if !out_error.is_null() {
+            // SAFETY: Caller guarantees `out_error` is writable when non-null.
+            unsafe {
+                *out_error = ptr::null_mut();
+            }
+        }
+
+        // SAFETY: `cache_dir` is null-checked inside `c_str_to_path`.
+        let dir = match unsafe { c_str_to_path(cache_dir) } {
+            Ok(path) => path,
+            Err(reason) => {
+                unsafe { write_owned_c_string(out_error, &format!("invalid cache dir: {reason}")) };
+                return false;
+            }
         };
-        ModelStore::new(PathBuf::from(dir)).total_cached_bytes()
+
+        match ModelStore::new(dir).try_total_cached_bytes() {
+            Ok(total) => {
+                if !out_bytes.is_null() {
+                    // SAFETY: Caller guarantees `out_bytes` is writable when non-null.
+                    unsafe {
+                        *out_bytes = total;
+                    }
+                }
+                true
+            }
+            Err(err) => {
+                // SAFETY: `out_error` is null-checked inside `write_owned_c_string`.
+                unsafe {
+                    write_owned_c_string(out_error, &err.to_string());
+                }
+                false
+            }
+        }
     }))
-    .unwrap_or(0)
+    .unwrap_or(false)
 }
 
 /// Runs a raw transcript through `localmoco-core`'s cleanup engine and privacy routing policy.
@@ -986,11 +1065,35 @@ mod tests {
         let src_cstr = CString::new(src_path.to_string_lossy().as_ref()).expect("src cstr");
         let digest_cstr = CString::new(digest).expect("digest cstr");
 
+        let empty_cstr = CString::new("").expect("empty");
         let mut err_ptr: *mut c_char = ptr::null_mut();
         let mut size_bytes: u64 = 0;
+        let mut total_bytes: u64 = 0;
         let mut removed = false;
 
         unsafe {
+            // Empty cache_dir must be rejected before any filesystem mutation.
+            assert!(!localmoco_model_install_file(
+                empty_cstr.as_ptr(),
+                model_cstr.as_ptr(),
+                src_cstr.as_ptr(),
+                digest_cstr.as_ptr(),
+                &raw mut err_ptr,
+            ));
+            assert!(!err_ptr.is_null());
+            localmoco_string_free(err_ptr);
+            err_ptr = ptr::null_mut();
+
+            assert!(!localmoco_model_remove(
+                empty_cstr.as_ptr(),
+                model_cstr.as_ptr(),
+                &raw mut removed,
+                &raw mut err_ptr,
+            ));
+            assert!(!err_ptr.is_null());
+            localmoco_string_free(err_ptr);
+            err_ptr = ptr::null_mut();
+
             assert!(localmoco_model_install_file(
                 dir_cstr.as_ptr(),
                 model_cstr.as_ptr(),
@@ -1009,10 +1112,13 @@ mod tests {
                 MODEL_INSTALLED
             );
             assert_eq!(size_bytes, payload.len() as u64);
-            assert_eq!(
-                localmoco_model_cache_total_bytes(dir_cstr.as_ptr()),
-                payload.len() as u64
-            );
+            assert!(localmoco_model_cache_total_bytes(
+                dir_cstr.as_ptr(),
+                &raw mut total_bytes,
+                &raw mut err_ptr,
+            ));
+            assert!(err_ptr.is_null());
+            assert_eq!(total_bytes, payload.len() as u64);
 
             assert!(localmoco_model_remove(
                 dir_cstr.as_ptr(),
@@ -1022,7 +1128,13 @@ mod tests {
             ));
             assert!(removed);
             assert!(err_ptr.is_null());
-            assert_eq!(localmoco_model_cache_total_bytes(dir_cstr.as_ptr()), 0);
+            assert!(localmoco_model_cache_total_bytes(
+                dir_cstr.as_ptr(),
+                &raw mut total_bytes,
+                &raw mut err_ptr,
+            ));
+            assert!(err_ptr.is_null());
+            assert_eq!(total_bytes, 0);
         }
 
         let _ = std::fs::remove_dir_all(&dir);

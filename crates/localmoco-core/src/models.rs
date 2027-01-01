@@ -1,0 +1,559 @@
+//! Model catalog, language capability metadata, and SHA-256 weight verification.
+
+use std::fmt::Write as _;
+
+use crate::error::CoreError;
+
+/// Whether a model performs speech recognition or post-processing transcript cleanup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelKind {
+    Asr,
+    CleanupLlm,
+}
+
+/// Underlying inference runtime used to execute a model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelRuntime {
+    /// Apple Silicon `CoreML` / Neural Engine via `FluidAudio`.
+    FluidAudio,
+    /// Cross-platform ONNX Runtime (`ort` / `transcribe-rs`).
+    OnnxOrt,
+    /// Apple Silicon native Metal inference via `mlx-swift`.
+    MlxSwift,
+    /// Cross-platform GGUF inference via `llama.cpp`.
+    LlamaCpp,
+    /// macOS 26+ built-in Apple Foundation Models framework.
+    AppleFoundation,
+    /// Optional localhost sidecar for bleeding-edge models (e.g., Photon).
+    LocalSidecar,
+    /// Zero-weight deterministic cleanup rules.
+    DeterministicRules,
+}
+
+/// Language support advertised by a model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LanguageCapability {
+    /// Supports English only; degrades on other languages.
+    EnglishOnly,
+    /// Supports multiple languages, one primary language per utterance.
+    Multilingual { languages: &'static [&'static str] },
+    /// Handles mid-sentence language mixing (e.g., `zh` + `en` technical dictation).
+    CodeSwitching { languages: &'static [&'static str] },
+    /// Does not depend on spoken language (e.g., deterministic whitespace/punctuation rules).
+    LanguageAgnostic,
+}
+
+impl LanguageCapability {
+    /// Returns `true` if the capability covers the given ISO 639-1 language tag (case-insensitive).
+    #[must_use]
+    pub fn supports_language(self, lang: &str) -> bool {
+        let normalized = normalize_lang(lang);
+        match self {
+            Self::EnglishOnly => normalized == "en",
+            Self::Multilingual { languages } | Self::CodeSwitching { languages } => languages
+                .iter()
+                .any(|supported| supported.eq_ignore_ascii_case(&normalized)),
+            Self::LanguageAgnostic => true,
+        }
+    }
+}
+
+/// User's desired dictation language mode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LanguagePreference {
+    /// Single fixed language (ISO 639-1 code, e.g. `"en"`, `"zh"`).
+    Single(String),
+    /// Automatically detect the spoken language per utterance.
+    AutoDetect,
+    /// Mixed-language dictation where secondary language tokens (e.g. English code terms)
+    /// must be preserved inside primary-language speech without translation.
+    CodeSwitch {
+        primary: String,
+        secondary: Vec<String>,
+    },
+}
+
+impl Default for LanguagePreference {
+    fn default() -> Self {
+        Self::Single("en".to_string())
+    }
+}
+
+/// Compatibility verdict between a `ModelDescriptor` and a `LanguagePreference`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CompatibilityStatus {
+    Compatible,
+    Limited { reason: String },
+    Incompatible { reason: String },
+}
+
+/// Declarative metadata for an ASR or cleanup model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModelDescriptor {
+    pub id: &'static str,
+    pub display_name: &'static str,
+    pub kind: ModelKind,
+    pub runtime: ModelRuntime,
+    pub language_capability: LanguageCapability,
+    pub supports_streaming: bool,
+    pub download_size_mb: u32,
+    pub active_ram_mb: u32,
+    pub typical_latency_ms: u32,
+    pub sha256: Option<&'static str>,
+}
+
+const PARAKEET_EU_LANGS: &[&str] = &[
+    "en", "de", "es", "fr", "it", "pt", "nl", "pl", "sv", "da", "fi", "no", "cs", "ro", "hu", "el",
+    "bg", "hr", "sk", "sl", "lt", "lv", "et", "ru", "uk",
+];
+
+const MULTILINGUAL_CORE_LANGS: &[&str] = &[
+    "en", "zh", "ja", "ko", "es", "fr", "de", "it", "pt", "ru", "ar", "hi",
+];
+
+const BUILTIN_MODELS: &[ModelDescriptor] = &[
+    // --- Streaming & Local ASR ---
+    ModelDescriptor {
+        id: "parakeet-redux-coreml",
+        display_name: "Parakeet-Redux 0.6B (CoreML / ANE)",
+        kind: ModelKind::Asr,
+        runtime: ModelRuntime::FluidAudio,
+        language_capability: LanguageCapability::Multilingual {
+            languages: PARAKEET_EU_LANGS,
+        },
+        supports_streaming: true,
+        download_size_mb: 178,
+        active_ram_mb: 240,
+        typical_latency_ms: 95,
+        sha256: None,
+    },
+    ModelDescriptor {
+        id: "moonshine-v2-en-onnx",
+        display_name: "Moonshine v2 Medium (ONNX)",
+        kind: ModelKind::Asr,
+        runtime: ModelRuntime::OnnxOrt,
+        language_capability: LanguageCapability::EnglishOnly,
+        supports_streaming: true,
+        download_size_mb: 245,
+        active_ram_mb: 310,
+        typical_latency_ms: 115,
+        sha256: None,
+    },
+    ModelDescriptor {
+        id: "qwen3-asr-streaming",
+        display_name: "Qwen3-ASR Streaming",
+        kind: ModelKind::Asr,
+        runtime: ModelRuntime::OnnxOrt,
+        language_capability: LanguageCapability::CodeSwitching {
+            languages: MULTILINGUAL_CORE_LANGS,
+        },
+        supports_streaming: true,
+        download_size_mb: 410,
+        active_ram_mb: 520,
+        typical_latency_ms: 140,
+        sha256: None,
+    },
+    ModelDescriptor {
+        id: "moondream-photon-sidecar",
+        display_name: "Moondream Photon (Local Sidecar)",
+        kind: ModelKind::Asr,
+        runtime: ModelRuntime::LocalSidecar,
+        language_capability: LanguageCapability::EnglishOnly,
+        supports_streaming: false,
+        download_size_mb: 0,
+        active_ram_mb: 0,
+        typical_latency_ms: 160,
+        sha256: None,
+    },
+    // --- Local Cleanup LLMs ---
+    ModelDescriptor {
+        id: "qwen35-0.8b-q4",
+        display_name: "Qwen 3.5 0.8B (Q4)",
+        kind: ModelKind::CleanupLlm,
+        runtime: ModelRuntime::LlamaCpp,
+        language_capability: LanguageCapability::CodeSwitching {
+            languages: MULTILINGUAL_CORE_LANGS,
+        },
+        supports_streaming: false,
+        download_size_mb: 580,
+        active_ram_mb: 640,
+        typical_latency_ms: 145,
+        sha256: None,
+    },
+    ModelDescriptor {
+        id: "gemma4-e2b-q4",
+        display_name: "Gemma 4 E2B (Q4)",
+        kind: ModelKind::CleanupLlm,
+        runtime: ModelRuntime::LlamaCpp,
+        language_capability: LanguageCapability::Multilingual {
+            languages: MULTILINGUAL_CORE_LANGS,
+        },
+        supports_streaming: false,
+        download_size_mb: 1300,
+        active_ram_mb: 1450,
+        typical_latency_ms: 210,
+        sha256: None,
+    },
+    ModelDescriptor {
+        id: "apple-foundation-3b",
+        display_name: "Apple Foundation Models (macOS 26+)",
+        kind: ModelKind::CleanupLlm,
+        runtime: ModelRuntime::AppleFoundation,
+        language_capability: LanguageCapability::Multilingual {
+            languages: MULTILINGUAL_CORE_LANGS,
+        },
+        supports_streaming: false,
+        download_size_mb: 0,
+        active_ram_mb: 0,
+        typical_latency_ms: 220,
+        sha256: None,
+    },
+    ModelDescriptor {
+        id: "rules-only",
+        display_name: "Rules Only (No LLM)",
+        kind: ModelKind::CleanupLlm,
+        runtime: ModelRuntime::DeterministicRules,
+        language_capability: LanguageCapability::LanguageAgnostic,
+        supports_streaming: false,
+        download_size_mb: 0,
+        active_ram_mb: 0,
+        typical_latency_ms: 2,
+        sha256: None,
+    },
+];
+
+/// Returns the built-in model catalog.
+#[must_use]
+pub const fn builtin_models() -> &'static [ModelDescriptor] {
+    BUILTIN_MODELS
+}
+
+/// Looks up a built-in model descriptor by its stable identifier.
+#[must_use]
+pub fn find_model(id: &str) -> Option<&'static ModelDescriptor> {
+    BUILTIN_MODELS.iter().find(|model| model.id == id)
+}
+
+/// Iterates over built-in models filtered by [`ModelKind`].
+pub fn models_by_kind(kind: ModelKind) -> impl Iterator<Item = &'static ModelDescriptor> {
+    BUILTIN_MODELS
+        .iter()
+        .filter(move |model| model.kind == kind)
+}
+
+/// Evaluates whether a model's [`LanguageCapability`] satisfies a user's [`LanguagePreference`].
+#[must_use]
+pub fn check_language_compatibility(
+    model: &ModelDescriptor,
+    preference: &LanguagePreference,
+) -> CompatibilityStatus {
+    match preference {
+        LanguagePreference::Single(lang) => {
+            if model.language_capability.supports_language(lang) {
+                CompatibilityStatus::Compatible
+            } else {
+                CompatibilityStatus::Incompatible {
+                    reason: format!(
+                        "{} does not support language `{}`",
+                        model.display_name,
+                        normalize_lang(lang)
+                    ),
+                }
+            }
+        }
+        LanguagePreference::AutoDetect => match model.language_capability {
+            LanguageCapability::EnglishOnly => CompatibilityStatus::Incompatible {
+                reason: format!(
+                    "{} is English-only and cannot auto-detect other languages",
+                    model.display_name
+                ),
+            },
+            LanguageCapability::Multilingual { .. }
+            | LanguageCapability::CodeSwitching { .. }
+            | LanguageCapability::LanguageAgnostic => CompatibilityStatus::Compatible,
+        },
+        LanguagePreference::CodeSwitch { primary, secondary } => {
+            let all_langs = std::iter::once(primary.as_str())
+                .chain(secondary.iter().map(String::as_str))
+                .collect::<Vec<_>>();
+
+            for lang in &all_langs {
+                if !model.language_capability.supports_language(lang) {
+                    return CompatibilityStatus::Incompatible {
+                        reason: format!(
+                            "{} does not support `{}` required for code-switching",
+                            model.display_name,
+                            normalize_lang(lang)
+                        ),
+                    };
+                }
+            }
+
+            match model.language_capability {
+                LanguageCapability::CodeSwitching { .. } | LanguageCapability::LanguageAgnostic => {
+                    CompatibilityStatus::Compatible
+                }
+                LanguageCapability::Multilingual { .. } => CompatibilityStatus::Limited {
+                    reason: format!(
+                        "{} supports multiple languages individually, but is not tuned for mid-sentence code-switching",
+                        model.display_name
+                    ),
+                },
+                LanguageCapability::EnglishOnly => CompatibilityStatus::Incompatible {
+                    reason: format!(
+                        "{} is English-only and does not support code-switching",
+                        model.display_name
+                    ),
+                },
+            }
+        }
+    }
+}
+
+fn normalize_lang(raw: &str) -> String {
+    raw.trim()
+        .split(['-', '_'])
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+}
+
+const SHA256_K: [u32; 64] = [
+    0x428a_2f98,
+    0x7137_4491,
+    0xb5c0_fbcf,
+    0xe9b5_dba5,
+    0x3956_c25b,
+    0x59f1_11f1,
+    0x923f_82a4,
+    0xab1c_5ed5,
+    0xd807_aa98,
+    0x1283_5b01,
+    0x2431_85be,
+    0x550c_7dc3,
+    0x72be_5d74,
+    0x80de_b1fe,
+    0x9bdc_06a7,
+    0xc19b_f174,
+    0xe49b_69c1,
+    0xefbe_4786,
+    0x0fc1_9dc6,
+    0x240c_a1cc,
+    0x2de9_2c6f,
+    0x4a74_84aa,
+    0x5cb0_a9dc,
+    0x76f9_88da,
+    0x983e_5152,
+    0xa831_c66d,
+    0xb003_27c8,
+    0xbf59_7fc7,
+    0xc6e0_0bf3,
+    0xd5a7_9147,
+    0x06ca_6351,
+    0x1429_2967,
+    0x27b7_0a85,
+    0x2e1b_2138,
+    0x4d2c_6dfc,
+    0x5338_0d13,
+    0x650a_7354,
+    0x766a_0abb,
+    0x81c2_c92e,
+    0x9272_2c85,
+    0xa2bf_e8a1,
+    0xa81a_664b,
+    0xc24b_8b70,
+    0xc76c_51a3,
+    0xd192_e819,
+    0xd699_0624,
+    0xf40e_3585,
+    0x106a_a070,
+    0x19a4_c116,
+    0x1e37_6c08,
+    0x2748_774c,
+    0x34b0_bcb5,
+    0x391c_0cb3,
+    0x4ed8_aa4a,
+    0x5b9c_ca4f,
+    0x682e_6ff3,
+    0x748f_82ee,
+    0x78a5_636f,
+    0x84c8_7814,
+    0x8cc7_0208,
+    0x90be_fffa,
+    0xa450_6ceb,
+    0xbef9_a3f7,
+    0xc671_78f2,
+];
+
+/// Computes a lowercase hexadecimal SHA-256 digest (FIPS 180-4) with zero external dependencies.
+#[must_use]
+#[allow(clippy::many_single_char_names)]
+pub fn sha256_hex(data: &[u8]) -> String {
+    let mut state: [u32; 8] = [
+        0x6a09_e667,
+        0xbb67_ae85,
+        0x3c6e_f372,
+        0xa54f_f53a,
+        0x510e_527f,
+        0x9b05_688c,
+        0x1f83_d9ab,
+        0x5be0_cd19,
+    ];
+
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut padded = Vec::with_capacity((data.len() + 9).div_ceil(64) * 64);
+    padded.extend_from_slice(data);
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in padded.chunks_exact(64) {
+        let mut schedule = [0u32; 64];
+        for (i, word) in chunk.chunks_exact(4).enumerate() {
+            schedule[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+        }
+        for i in 16..64 {
+            let s0 = schedule[i - 15].rotate_right(7)
+                ^ schedule[i - 15].rotate_right(18)
+                ^ (schedule[i - 15] >> 3);
+            let s1 = schedule[i - 2].rotate_right(17)
+                ^ schedule[i - 2].rotate_right(19)
+                ^ (schedule[i - 2] >> 10);
+            schedule[i] = schedule[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(schedule[i - 7])
+                .wrapping_add(s1);
+        }
+
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = state;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(SHA256_K[i])
+                .wrapping_add(schedule[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
+        state[5] = state[5].wrapping_add(f);
+        state[6] = state[6].wrapping_add(g);
+        state[7] = state[7].wrapping_add(h);
+    }
+
+    let mut out = String::with_capacity(64);
+    for word in state {
+        let _ = write!(out, "{word:08x}");
+    }
+    out
+}
+
+/// Verifies downloaded model bytes against an expected hex SHA-256 checksum.
+pub fn verify_sha256(data: &[u8], expected_hex: &str) -> Result<(), CoreError> {
+    let actual = sha256_hex(data);
+    let expected = expected_hex.trim().to_ascii_lowercase();
+    if actual == expected {
+        Ok(())
+    } else {
+        Err(CoreError::ChecksumMismatch { expected, actual })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn moonshine_english_only_rejects_multilingual_and_codeswitch() {
+        let moonshine = find_model("moonshine-v2-en-onnx").expect("moonshine exists");
+
+        assert_eq!(
+            check_language_compatibility(moonshine, &LanguagePreference::Single("en-US".into())),
+            CompatibilityStatus::Compatible
+        );
+        assert!(matches!(
+            check_language_compatibility(moonshine, &LanguagePreference::AutoDetect),
+            CompatibilityStatus::Incompatible { .. }
+        ));
+        assert!(matches!(
+            check_language_compatibility(
+                moonshine,
+                &LanguagePreference::CodeSwitch {
+                    primary: "zh".into(),
+                    secondary: vec!["en".into()],
+                }
+            ),
+            CompatibilityStatus::Incompatible { .. }
+        ));
+    }
+
+    #[test]
+    fn qwen3_asr_supports_bilingual_codeswitching_while_parakeet_is_limited() {
+        let qwen = find_model("qwen3-asr-streaming").expect("qwen3-asr exists");
+        let parakeet = find_model("parakeet-redux-coreml").expect("parakeet exists");
+
+        let zh_en = LanguagePreference::CodeSwitch {
+            primary: "zh".into(),
+            secondary: vec!["en".into()],
+        };
+        assert_eq!(
+            check_language_compatibility(qwen, &zh_en),
+            CompatibilityStatus::Compatible
+        );
+        assert!(matches!(
+            check_language_compatibility(parakeet, &zh_en),
+            CompatibilityStatus::Incompatible { .. }
+        ));
+
+        let de_en = LanguagePreference::CodeSwitch {
+            primary: "de".into(),
+            secondary: vec!["en".into()],
+        };
+        assert!(matches!(
+            check_language_compatibility(parakeet, &de_en),
+            CompatibilityStatus::Limited { .. }
+        ));
+    }
+
+    #[test]
+    fn sha256_matches_fips_180_4_vectors() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert!(
+            verify_sha256(
+                b"abc",
+                "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD"
+            )
+            .is_ok()
+        );
+        assert!(matches!(
+            verify_sha256(b"abc", "0000"),
+            Err(CoreError::ChecksumMismatch { .. })
+        ));
+    }
+}

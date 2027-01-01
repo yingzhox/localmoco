@@ -4,6 +4,7 @@ use crate::engine::{
     CleanupEngine, CleanupRequest, CleanupRoute, TranscriptChunk, TranscriptionEngine,
 };
 use crate::error::CoreError;
+use crate::models::LanguagePreference;
 
 /// Lifecycle state of a push-to-talk or toggle dictation session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,6 +41,7 @@ pub struct DictationSession<T, C> {
     cleanup: C,
     format: AudioFormat,
     privacy: PrivacyPolicy,
+    language: LanguagePreference,
     state: SessionState,
     active_context: ActiveAppContext,
     recorded_ms: u64,
@@ -57,10 +59,28 @@ where
             cleanup,
             format: AudioFormat::asr_default(),
             privacy,
+            language: LanguagePreference::default(),
             state: SessionState::Idle,
             active_context: ActiveAppContext::default(),
             recorded_ms: 0,
         }
+    }
+
+    /// Configures the active language preference (e.g., single language, auto-detect, or code-switching).
+    #[must_use]
+    pub fn with_language(mut self, language: LanguagePreference) -> Self {
+        self.language = language;
+        self
+    }
+
+    /// Updates the language preference for subsequent dictations.
+    pub fn set_language(&mut self, language: LanguagePreference) {
+        self.language = language;
+    }
+
+    #[must_use]
+    pub const fn language(&self) -> &LanguagePreference {
+        &self.language
     }
 
     #[must_use]
@@ -138,6 +158,7 @@ where
             raw_text: &raw_chunk.text,
             confidence: raw_chunk.confidence,
             context: &self.active_context,
+            language: &self.language,
             route,
         };
 
@@ -306,5 +327,41 @@ mod tests {
                 actual_hz: 48_000,
             }
         );
+    }
+
+    #[test]
+    fn forwards_codeswitch_language_preference_to_cleanup_engine() {
+        #[derive(Debug)]
+        struct LangTagCleanup;
+
+        impl CleanupEngine for LangTagCleanup {
+            fn clean(&self, request: &CleanupRequest<'_>) -> Result<String, CoreError> {
+                match request.language {
+                    LanguagePreference::CodeSwitch { primary, secondary } => Ok(format!(
+                        "[{primary}+{}] {}",
+                        secondary.join(","),
+                        request.raw_text.trim()
+                    )),
+                    _ => Ok(request.raw_text.trim().to_string()),
+                }
+            }
+        }
+
+        let asr = StubAsr {
+            frames_seen: 0,
+            final_text: "请帮我重构 DictationSession".to_string(),
+            confidence: 0.92,
+        };
+        let mut session = DictationSession::new(asr, LangTagCleanup, PrivacyPolicy::default())
+            .with_language(LanguagePreference::CodeSwitch {
+                primary: "zh".to_string(),
+                secondary: vec!["en".to_string()],
+            });
+
+        session
+            .start(ActiveAppContext::default())
+            .expect("start succeeds");
+        let output = session.finish().expect("finish succeeds");
+        assert_eq!(output.cleaned_text, "[zh+en] 请帮我重构 DictationSession");
     }
 }

@@ -8,10 +8,10 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 
 use localmoco_core::{
-    ActiveAppContext, AudioFormat, AudioFrame, CleanupRoute, CompatibilityStatus, CoreError,
-    DictationSession, EnergyVad, FrameChunker, HybridCleanupEngine, LanguagePreference,
-    PrivacyPolicy, RuleBasedCleanupEngine, TranscriptChunk, TranscriptionEngine, VadEngine,
-    VadState, check_language_compatibility, find_model,
+    ActiveAppContext, AudioFormat, AudioFrame, CleanupEngine, CleanupRequest, CleanupRoute,
+    CompatibilityStatus, CoreError, DictationSession, EnergyVad, FrameChunker, HybridCleanupEngine,
+    LanguagePreference, PrivacyPolicy, RuleBasedCleanupEngine, TranscriptChunk,
+    TranscriptionEngine, VadEngine, VadState, check_language_compatibility, find_model,
 };
 
 #[cfg(test)]
@@ -420,6 +420,87 @@ pub unsafe extern "C" fn localmoco_session_cancel(handle: *mut LocalmocoSessionH
     }));
 }
 
+/// Runs a raw transcript through `localmoco-core`'s cleanup engine and privacy routing policy.
+///
+/// Always initializes `*out_cleaned = NULL` before returning `false` on error.
+///
+/// # Safety
+/// String input pointers must each be null or valid NUL-terminated C strings.
+/// Any non-null output pointer must be valid and writable; any non-null string written to
+/// `out_cleaned` must be freed with [`localmoco_string_free`].
+#[allow(unsafe_code, clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn localmoco_cleanup_text(
+    raw_text: *const c_char,
+    confidence: f32,
+    app_id: *const c_char,
+    app_name: *const c_char,
+    surrounding_text: *const c_char,
+    lang_mode: u8,
+    allow_cloud_boost: bool,
+    cloud_threshold: f32,
+    out_cleaned: *mut *mut c_char,
+    out_route: *mut u8,
+) -> bool {
+    catch_unwind(AssertUnwindSafe(|| {
+        if !out_cleaned.is_null() {
+            // SAFETY: Caller guarantees `out_cleaned` is writable when non-null.
+            unsafe {
+                *out_cleaned = ptr::null_mut();
+            }
+        }
+
+        // SAFETY: String pointers are null-checked inside `c_str_to_string`.
+        let Some(raw) = (unsafe { c_str_to_string(raw_text) }) else {
+            return false;
+        };
+        let context = ActiveAppContext {
+            app_id: unsafe { c_str_to_string(app_id) }.unwrap_or_default(),
+            app_name: unsafe { c_str_to_string(app_name) }.unwrap_or_default(),
+            surrounding_text: unsafe { c_str_to_string(surrounding_text) },
+            vocabulary_hints: Vec::new(),
+        };
+
+        let policy = PrivacyPolicy {
+            allow_cloud_boost,
+            cloud_escalation_threshold: cloud_threshold.clamp(0.0, 1.0),
+            ..PrivacyPolicy::default()
+        };
+        let route = if policy.should_escalate_to_cloud(&context.app_id, confidence) {
+            CleanupRoute::CloudBoost
+        } else {
+            CleanupRoute::Local
+        };
+        let language = decode_language_mode(lang_mode);
+
+        let engine = HybridCleanupEngine::new(RuleBasedCleanupEngine);
+        let request = CleanupRequest {
+            raw_text: &raw,
+            confidence: confidence.clamp(0.0, 1.0),
+            context: &context,
+            language: &language,
+            route,
+        };
+
+        let Ok(cleaned) = engine.clean(&request) else {
+            return false;
+        };
+
+        // SAFETY: Output pointers are null-checked before dereferencing.
+        unsafe {
+            write_owned_c_string(out_cleaned, &cleaned);
+            if !out_route.is_null() {
+                *out_route = match route {
+                    CleanupRoute::Local => ROUTE_LOCAL,
+                    CleanupRoute::CloudBoost => ROUTE_CLOUD_BOOST,
+                };
+            }
+        }
+        true
+    }))
+    .unwrap_or(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -530,6 +611,36 @@ mod tests {
             ));
             localmoco_session_cancel(handle);
             localmoco_session_free(handle);
+        }
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn c_abi_cleanup_text_strips_fillers_and_enforces_privacy_blocklist() {
+        let raw = CString::new("  uh,  let's   um  ship   it  ").expect("cstring");
+        let ghostty = CString::new("com.mitchellh.ghostty").expect("cstring");
+        let ghostty_name = CString::new("Ghostty").expect("cstring");
+        let mut cleaned_ptr: *mut c_char = ptr::null_mut();
+        let mut route: u8 = 99;
+
+        unsafe {
+            assert!(localmoco_cleanup_text(
+                raw.as_ptr(),
+                0.50,
+                ghostty.as_ptr(),
+                ghostty_name.as_ptr(),
+                ptr::null(),
+                LANG_ENGLISH,
+                true,
+                0.80,
+                &raw mut cleaned_ptr,
+                &raw mut route,
+            ));
+            assert_eq!(route, ROUTE_LOCAL);
+            assert!(!cleaned_ptr.is_null());
+            let cleaned = CStr::from_ptr(cleaned_ptr).to_string_lossy().into_owned();
+            assert_eq!(cleaned, "let's ship it");
+            localmoco_string_free(cleaned_ptr);
         }
     }
 }

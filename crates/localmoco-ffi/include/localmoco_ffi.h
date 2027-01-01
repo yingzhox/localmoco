@@ -78,6 +78,21 @@ bool localmoco_session_finish(
 /* Cancels any active dictation and discards buffered audio. */
 void localmoco_session_cancel(LocalmocoSessionHandle *handle);
 
+/* Runs a raw transcript through `localmoco-core`'s cleanup & privacy routing policy.
+ * `*out_cleaned` is an owned UTF-8 string that must be freed with `localmoco_string_free`. */
+bool localmoco_cleanup_text(
+    const char *raw_text,
+    float confidence,
+    const char *app_id,
+    const char *app_name,
+    const char *surrounding_text,
+    uint8_t lang_mode,
+    bool allow_cloud_boost,
+    float cloud_threshold,
+    char **out_cleaned,
+    uint8_t *out_route
+);
+
 #ifdef __cplusplus
 }
 #endif

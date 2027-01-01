@@ -26,5 +26,7 @@
     <true/>
     <key>NSMicrophoneUsageDescription</key>
     <string>Localmoco captures microphone audio locally while your dictation shortcut is active.</string>
+    <key>NSSpeechRecognitionUsageDescription</key>
+    <string>Localmoco uses on-device speech recognition to transcribe your voice locally without sending audio off your Mac.</string>
 </dict>
 </plist>

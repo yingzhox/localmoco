@@ -119,7 +119,8 @@ final class DictationCoordinator {
         let currentSessionID = activeSessionID
 
         let context = ActiveAppContextReader.captureSnapshot(
-            includeSurroundingText: appState.surroundingCaretContext
+            includeSurroundingText: appState.surroundingCaretContext,
+            includeWindowTitle: appState.ideSymbolHints
         )
         let languageMode = appState.languageMode
         activeContext = context
@@ -182,6 +183,7 @@ final class DictationCoordinator {
             processID: 0,
             appID: "",
             appName: "Unknown",
+            windowTitle: nil,
             surroundingText: nil,
             focusedElement: nil
         )
@@ -206,6 +208,7 @@ final class DictationCoordinator {
 
         let currentSessionID = activeSessionID
         let languageMode = appState.languageMode
+        let vocabularyHints = appState.customVocabulary
         let allowCloudBoost = appState.allowCloudBoost
         let cloudThreshold = Float(appState.cloudEscalationThreshold)
         appState.hudState = .finalizing
@@ -229,6 +232,7 @@ final class DictationCoordinator {
                         rawText: speechOut.text,
                         confidence: speechOut.confidence,
                         context: context,
+                        vocabularyHints: vocabularyHints,
                         languageMode: languageMode,
                         allowCloudBoost: allowCloudBoost,
                         cloudThreshold: cloudThreshold

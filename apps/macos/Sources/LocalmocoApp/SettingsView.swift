@@ -577,9 +577,19 @@ struct SettingsView: View {
                     palette: palette
                 )
                 Spacer()
-                Toggle("Show raw ASR", isOn: $appState.showRawASRInHistory)
-                    .font(.system(size: 12))
-                    .foregroundStyle(palette.textSecondary)
+                HStack(spacing: 12) {
+                    Toggle("Show raw ASR", isOn: $appState.showRawASRInHistory)
+                        .font(.system(size: 12))
+                        .foregroundStyle(palette.textSecondary)
+                    if !appState.history.isEmpty {
+                        Button("Clear") {
+                            appState.clearHistory()
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 12))
+                        .foregroundStyle(palette.textMuted)
+                    }
+                }
             }
 
             if appState.history.isEmpty {

@@ -4,23 +4,29 @@ use crate::engine::{CleanupEngine, CleanupRequest};
 use crate::error::CoreError;
 use crate::models::LanguagePreference;
 
-/// Fast, deterministic local cleanup (`<1ms`) that normalizes whitespace and strips
-/// standalone spoken filler words (`uh`, `um`, `er`, `erm`).
+/// Fast, deterministic local cleanup (`<1ms`) that normalizes whitespace, strips
+/// standalone spoken filler words (`uh`, `um`, `er`, `erm`), and applies exact or
+/// multi-word technical vocabulary casing from `context.vocabulary_hints`.
 ///
-/// Complex rewrites—self-corrections, paragraph formatting, bilingual code-switching,
-/// and IDE vocabulary casing—are delegated to a local cleanup LLM via [`HybridCleanupEngine`].
+/// Complex rewrites—self-corrections, paragraph formatting, and bilingual code-switching—
+/// are delegated to a local cleanup LLM via [`HybridCleanupEngine`].
 #[derive(Debug, Default, Clone, Copy)]
 pub struct RuleBasedCleanupEngine;
 
 impl CleanupEngine for RuleBasedCleanupEngine {
     fn clean(&self, request: &CleanupRequest<'_>) -> Result<String, CoreError> {
-        let cleaned = request
+        let tokens: Vec<&str> = request
             .raw_text
             .split_whitespace()
             .filter(|token| !is_filler_word(token))
-            .collect::<Vec<_>>()
-            .join(" ");
-        Ok(cleaned)
+            .collect();
+
+        if request.context.vocabulary_hints.is_empty() {
+            return Ok(tokens.join(" "));
+        }
+
+        let normalized = apply_vocabulary_hints(&tokens, &request.context.vocabulary_hints);
+        Ok(normalized.join(" "))
     }
 }
 
@@ -104,6 +110,150 @@ fn is_filler_word(token: &str) -> bool {
         cleaned.to_ascii_lowercase().as_str(),
         "uh" | "um" | "uhh" | "umm" | "er" | "erm"
     )
+}
+
+struct PreparedHint<'a> {
+    display: &'a str,
+    lower: String,
+    alnum_lower: String,
+    has_internal_boundary: bool,
+}
+
+fn prepare_hints(hints: &[String]) -> Vec<PreparedHint<'_>> {
+    hints
+        .iter()
+        .filter_map(|hint| {
+            let trimmed = hint.trim();
+            if trimmed.len() < 2 {
+                return None;
+            }
+            let alnum_lower: String = trimmed
+                .chars()
+                .filter(char::is_ascii_alphanumeric)
+                .map(|c| c.to_ascii_lowercase())
+                .collect();
+            if alnum_lower.len() < 2 {
+                return None;
+            }
+            let has_internal_boundary = trimmed.contains(['-', '_', '.'])
+                || (trimmed.chars().any(|c| c.is_ascii_lowercase())
+                    && trimmed.chars().skip(1).any(|c| c.is_ascii_uppercase()));
+            Some(PreparedHint {
+                display: trimmed,
+                lower: trimmed.to_ascii_lowercase(),
+                alnum_lower,
+                has_internal_boundary,
+            })
+        })
+        .collect()
+}
+
+fn split_token_affixes(token: &str) -> (&str, &str, &str) {
+    let start = token
+        .find(|c: char| c.is_alphanumeric())
+        .unwrap_or(token.len());
+    let end = token
+        .rfind(|c: char| c.is_alphanumeric())
+        .map_or(start, |idx| {
+            idx + token[idx..].chars().next().map_or(0, char::len_utf8)
+        });
+    if start >= end {
+        return (token, "", "");
+    }
+    (&token[..start], &token[start..end], &token[end..])
+}
+
+fn apply_vocabulary_hints(tokens: &[&str], hints: &[String]) -> Vec<String> {
+    let prepared = prepare_hints(hints);
+    if prepared.is_empty() {
+        return tokens.iter().map(|t| (*t).to_string()).collect();
+    }
+
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut i = 0;
+
+    while i < tokens.len() {
+        // Try multi-word spoken identifier matches (longest first: 3 words, then 2 words).
+        let mut matched_span = false;
+        for span in [3_usize, 2_usize] {
+            if i + span > tokens.len() {
+                continue;
+            }
+            let (first_lead, first_core, first_trail) = split_token_affixes(tokens[i]);
+            if first_core.is_empty() || !first_trail.is_empty() {
+                continue;
+            }
+
+            let mut valid_span = true;
+            let mut combined = first_core
+                .chars()
+                .filter(char::is_ascii_alphanumeric)
+                .map(|c| c.to_ascii_lowercase())
+                .collect::<String>();
+
+            let mut last_trail = "";
+            for offset in 1..span {
+                let (lead, core, trail) = split_token_affixes(tokens[i + offset]);
+                if core.is_empty() || !lead.is_empty() {
+                    valid_span = false;
+                    break;
+                }
+                if offset + 1 < span && !trail.is_empty() {
+                    valid_span = false;
+                    break;
+                }
+                for c in core.chars().filter(char::is_ascii_alphanumeric) {
+                    combined.push(c.to_ascii_lowercase());
+                }
+                last_trail = trail;
+            }
+
+            if !valid_span || combined.is_empty() {
+                continue;
+            }
+
+            if let Some(hint) = prepared
+                .iter()
+                .find(|h| h.has_internal_boundary && h.alnum_lower == combined)
+            {
+                out.push(format!("{first_lead}{}{last_trail}", hint.display));
+                i += span;
+                matched_span = true;
+                break;
+            }
+        }
+
+        if matched_span {
+            continue;
+        }
+
+        // Single-token case-insensitive match preserving leading/trailing punctuation.
+        let (lead, core, trail) = split_token_affixes(tokens[i]);
+        if !core.is_empty() {
+            let core_lower = core.to_ascii_lowercase();
+            let core_alnum: String = core
+                .chars()
+                .filter(char::is_ascii_alphanumeric)
+                .map(|c| c.to_ascii_lowercase())
+                .collect();
+
+            if let Some(hint) = prepared.iter().find(|h| {
+                h.lower == core_lower
+                    || (h.has_internal_boundary
+                        && !core_alnum.is_empty()
+                        && h.alnum_lower == core_alnum)
+            }) {
+                out.push(format!("{lead}{}{trail}", hint.display));
+                i += 1;
+                continue;
+            }
+        }
+
+        out.push(tokens[i].to_string());
+        i += 1;
+    }
+
+    out
 }
 
 fn contains_correction_marker(words: &[&str]) -> bool {
@@ -211,6 +361,54 @@ mod tests {
         assert_eq!(
             hybrid.clean(&trailing_marker).expect("marker"),
             "[llm] Tuesday, no wait."
+        );
+    }
+
+    #[test]
+    fn rule_engine_applies_single_and_multiword_vocabulary_hints_preserving_punctuation() {
+        let ctx = ActiveAppContext {
+            app_id: "com.todesktop.cursor".to_string(),
+            app_name: "Cursor".to_string(),
+            surrounding_text: None,
+            vocabulary_hints: vec![
+                "Localmoco".to_string(),
+                "UniFFI".to_string(),
+                "DictationSession".to_string(),
+                "localmoco-core".to_string(),
+                "CGEventTap".to_string(),
+            ],
+        };
+        let lang = LanguagePreference::default();
+        let req = CleanupRequest {
+            raw_text: "uh check (uniffi), dictation session in localmoco core via cg event tap!",
+            confidence: 0.94,
+            context: &ctx,
+            language: &lang,
+            route: CleanupRoute::Local,
+        };
+        assert_eq!(
+            RuleBasedCleanupEngine.clean(&req).expect("vocab cleanup"),
+            "check (UniFFI), DictationSession in localmoco-core via CGEventTap!"
+        );
+    }
+
+    #[test]
+    fn rule_engine_does_not_merge_vocabulary_across_punctuation_boundaries() {
+        let ctx = ActiveAppContext {
+            vocabulary_hints: vec!["Localmoco".to_string(), "localmoco-core".to_string()],
+            ..ActiveAppContext::default()
+        };
+        let lang = LanguagePreference::default();
+        let req = CleanupRequest {
+            raw_text: "localmoco, core is fast.",
+            confidence: 0.95,
+            context: &ctx,
+            language: &lang,
+            route: CleanupRoute::Local,
+        };
+        assert_eq!(
+            RuleBasedCleanupEngine.clean(&req).expect("punct boundary"),
+            "Localmoco, core is fast."
         );
     }
 }

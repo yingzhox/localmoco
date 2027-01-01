@@ -10,13 +10,13 @@ Automates end-to-end PR creation for the current work using the repository's `/p
 ### 1. Load the `/pr` template
 Read `.agents/skills/pr/SKILL.md` so the PR body follows the exact `## Summary`, `## Evidence`, and `## Merge Danger` structure.
 
-### 2. Inspect branch and working tree
-Run `git status -sb` and `git branch --show-current`:
+### 2. Inspect branch, committed diff, and working tree
+Run `git status -sb`, `git branch --show-current`, `git diff --name-only main...HEAD`, and `git diff --cached --name-only`:
 - **Never push directly to `main` or `master`.** If currently on `main`, create a descriptive feature branch (`feat/...`, `fix/...`, `chore/...`) first.
-- Review modified and untracked files carefully. Stage **only** files belonging to the current task—leave unrelated untracked scratch files, local notes, or unrelated assets unstaged unless the user explicitly asked to include them.
+- Review modified, already-staged, committed-on-branch, and untracked files carefully. Stage **only** files belonging to the current task—leave unrelated untracked scratch files, local notes, or unrelated assets unstaged unless the user explicitly asked to include them.
 
 ### 3. Run required verification checks
-Before committing or pushing, run the checks for every touched area:
+Before committing or pushing, run the checks for every area touched across both the working tree and `git diff --name-only main...HEAD`:
 - If Rust files (`crates/`, `Cargo.toml`, `deny.toml`) changed:
   ```bash
   cargo fmt --all -- --check
@@ -31,7 +31,7 @@ Before committing or pushing, run the checks for every touched area:
 Stop and fix any failure before creating the PR.
 
 ### 4. Commit and push
-Run `git add <files>`, `git commit -m "<conventional commit title>"`, and `git push -u origin <branch>` as its own command (never chained with `gh` on the same command line).
+Verify `git diff --cached --name-only` contains no unrelated pre-staged files, then commit with explicit pathspecs (`git add <files> && git commit -m "<conventional commit title>" -- <files>`) and run `git push -u origin <branch>` as its own command (never chained with `gh` on the same command line).
 
 ### 5. Draft the PR title and `/pr` body
 - **Title**: concise conventional commit style (under ~72 chars).

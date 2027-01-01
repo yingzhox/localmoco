@@ -95,14 +95,16 @@ final class AudioCaptureService: @unchecked Sendable {
                 }
             }
 
-            if let outBuffer = reusableOutBuffer,
-               let count = Self.convertTo16kMono(buffer: buffer, outBuffer: outBuffer, converter: converter),
-               let channelData = outBuffer.floatChannelData
-            {
-                let ptr = UnsafeBufferPointer(start: channelData[0], count: count)
-                self.state.withLockUnchecked { s in
-                    if s.isCapturing && s.generation == generation {
-                        s.samples16k.append(contentsOf: ptr)
+            if let outBuffer = reusableOutBuffer {
+                Self.convertAndAppendAllFrames(
+                    buffer: buffer,
+                    outBuffer: outBuffer,
+                    converter: converter
+                ) { ptr in
+                    self.state.withLockUnchecked { s in
+                        if s.isCapturing && s.generation == generation {
+                            s.samples16k.append(contentsOf: ptr)
+                        }
                     }
                 }
             }
@@ -161,25 +163,41 @@ final class AudioCaptureService: @unchecked Sendable {
         return min(1.0, max(0.0, rms * 5.5))
     }
 
-    private static func convertTo16kMono(
+    /// Drains all frames from `buffer` into `outBuffer` in a loop so larger-than-requested
+    /// CoreAudio tap buffers are never truncated while reusing a single pre-allocated buffer.
+    private static func convertAndAppendAllFrames(
         buffer: AVAudioPCMBuffer,
         outBuffer: AVAudioPCMBuffer,
-        converter: AVAudioConverter
-    ) -> Int? {
-        outBuffer.frameLength = outBuffer.frameCapacity
-        var error: NSError?
-        var consumed = false
-        converter.convert(to: outBuffer, error: &error) { _, outStatus in
-            if consumed {
-                outStatus.pointee = .noDataNow
-                return nil
+        converter: AVAudioConverter,
+        append: (UnsafeBufferPointer<Float>) -> Void
+    ) {
+        var suppliedInput = false
+        while true {
+            outBuffer.frameLength = outBuffer.frameCapacity
+            var error: NSError?
+            let status = converter.convert(to: outBuffer, error: &error) { _, outStatus in
+                if suppliedInput {
+                    outStatus.pointee = .noDataNow
+                    return nil
+                }
+                suppliedInput = true
+                outStatus.pointee = .haveData
+                return buffer
             }
-            consumed = true
-            outStatus.pointee = .haveData
-            return buffer
-        }
 
-        guard error == nil, outBuffer.frameLength > 0 else { return nil }
-        return Int(outBuffer.frameLength)
+            guard error == nil else { break }
+
+            let count = Int(outBuffer.frameLength)
+            if count > 0, let channelData = outBuffer.floatChannelData {
+                append(UnsafeBufferPointer(start: channelData[0], count: count))
+            }
+
+            if status == .endOfStream || status == .error || count == 0 {
+                break
+            }
+            if suppliedInput && count < Int(outBuffer.frameCapacity) {
+                break
+            }
+        }
     }
 }

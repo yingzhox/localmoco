@@ -175,6 +175,22 @@ private struct PillHUDView: View {
                 .padding(.horizontal, 16)
                 .frame(height: 40)
 
+            case let .captured(appName, latencyMs):
+                HStack(spacing: 8) {
+                    Image(systemName: "waveform")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(palette.accentFill)
+                    Text("Captured for \(appName)")
+                        .font(.system(size: 13, weight: .regular))
+                        .foregroundStyle(palette.textPrimary)
+                    Text("\(latencyMs) ms")
+                        .font(.system(size: 11.5, weight: .regular, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundStyle(palette.textMuted)
+                }
+                .padding(.horizontal, 16)
+                .frame(height: 38)
+
             case let .inserted(appName, latencyMs):
                 HStack(spacing: 8) {
                     Image(systemName: "checkmark")

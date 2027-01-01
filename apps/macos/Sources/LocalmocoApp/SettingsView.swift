@@ -6,7 +6,6 @@ struct SettingsView: View {
     @Bindable var appState: LocalmocoAppState
     let permissions: PermissionsManager
     let onRetryHotkey: () -> Void
-    @State private var selectedTab: SettingsTab = .general
     @State private var newVocabTerm: String = ""
 
     var body: some View {
@@ -18,7 +17,7 @@ struct SettingsView: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
-                    content(for: selectedTab, palette: palette)
+                    content(for: appState.selectedSettingsTab, palette: palette)
                 }
                 .frame(maxWidth: 520, alignment: .leading)
                 .padding(.horizontal, 28)
@@ -36,9 +35,9 @@ struct SettingsView: View {
     private func sidebar(palette: FinishPalette) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             ForEach(SettingsTab.allCases) { tab in
-                let isSelected = selectedTab == tab
+                let isSelected = appState.selectedSettingsTab == tab
                 Button {
-                    selectedTab = tab
+                    appState.selectedSettingsTab = tab
                 } label: {
                     Text(tab.rawValue)
                         .font(.system(size: 13, weight: isSelected ? .medium : .regular))

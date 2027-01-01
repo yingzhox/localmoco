@@ -9,8 +9,9 @@ Systematically resolves code review comments (from GitHub PR reviews, automated 
 
 ### 1. Collect all review findings and CI failures
 - **If given a GitHub PR URL (or active PR tab):**
-  1. Try `gh pr view <num> --json title,state,reviews,comments,statusCheckRollup` and `gh api repos/<owner>/<repo>/pulls/<num>/comments` (plus `gh run view <id> --log-failed` for any failing check).
+  1. Try `gh pr view <num> --json title,state,headRefName,reviews,comments,statusCheckRollup` and `gh api repos/<owner>/<repo>/pulls/<num>/comments --paginate` (plus `gh run view <id> --log-failed` for any failing check).
   2. If `gh` fails (e.g., local TLS or auth error), delegate a read-only inspection of the PR page and any failing GitHub Actions job logs to the `browser` subagent to extract every inline comment, review summary, and exact CI error message with file/line numbers.
+  3. **Verify the local branch matches the PR's head branch** (`git branch --show-current`) before editing; check out the PR's head branch if different.
 - **If addressing a local `/code-review` report:**
   Collect every item from both the `## Standards` and `## Spec` sections.
 
@@ -35,15 +36,18 @@ Run the full verification suite for the touched areas:
   cargo fmt --all -- --check
   cargo clippy --workspace --all-targets -- -D warnings
   cargo test --workspace
+  cargo deny check # when cargo-deny is installed locally
   ```
 - macOS Swift changes:
   ```bash
   swift build --package-path apps/macos
   swift build -c release --package-path apps/macos
+  # Also run `swift test --package-path apps/macos` when Swift test targets exist.
   ```
 
 ### 5. Commit, push (when on a PR branch), and report
-- If working on an open PR branch, stage only the fix files, commit with `fix(<scope>): <concise summary>`, and run `git push` so CI re-runs automatically.
+- Confirm `git branch --show-current` matches the PR's head branch and inspect `git diff --cached --name-only` so unrelated pre-staged files are not accidentally included.
+- Stage only the fix files, commit with explicit pathspecs (`git commit -m "fix(<scope>): <concise summary>" -- <files>`), and run `git push` so CI re-runs automatically.
 - Report a concise itemized summary of:
   1. Every review/CI issue fixed (with clickable file links).
   2. Any findings intentionally deferred (with rationale).

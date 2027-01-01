@@ -21,6 +21,7 @@ final class GlobalHotkeyMonitor {
     private var isRightCommandDown = false
     private var isSessionActive = false
     private var isHandsFreeMode = false
+    private var isPendingDoubleTap = false
     private var pressStartDate: Date?
     private var lastQuickTapReleaseDate: Date?
 
@@ -86,12 +87,18 @@ final class GlobalHotkeyMonitor {
         isRightCommandDown = false
         isSessionActive = false
         isHandsFreeMode = false
+        isPendingDoubleTap = false
         pressStartDate = nil
         lastQuickTapReleaseDate = nil
     }
 
     private func handleEvent(type: CGEventType, keyCode: Int64, rightCommandActive: Bool) {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            let hadActiveSession = isSessionActive
+            resetSessionState()
+            if hadActiveSession {
+                onCancel?()
+            }
             if let tap = eventTap {
                 CGEvent.tapEnable(tap: tap, enable: true)
             }
@@ -99,9 +106,11 @@ final class GlobalHotkeyMonitor {
         }
 
         if type == .keyDown {
-            if keyCode == Self.escapeKeyCode, isSessionActive {
+            if keyCode == Self.escapeKeyCode {
+                // Forward Escape even during post-release finalization so the coordinator can cancel `finishTask`.
                 isSessionActive = false
                 isHandsFreeMode = false
+                isPendingDoubleTap = false
                 lastQuickTapReleaseDate = nil
                 onCancel?()
                 return
@@ -111,6 +120,7 @@ final class GlobalHotkeyMonitor {
             // treat it as a normal macOS keyboard shortcut and cancel dictation.
             if isRightCommandDown && isSessionActive && !isHandsFreeMode {
                 isSessionActive = false
+                isPendingDoubleTap = false
                 pressStartDate = nil
                 lastQuickTapReleaseDate = nil
                 onCancel?()
@@ -136,19 +146,20 @@ final class GlobalHotkeyMonitor {
         if isHandsFreeMode && isSessionActive {
             isHandsFreeMode = false
             isSessionActive = false
+            isPendingDoubleTap = false
             lastQuickTapReleaseDate = nil
             onFinish?()
             return
         }
 
+        // Only promote to hands-free on release if this second tap is ALSO quick (<= 250 ms).
         if let lastRelease = lastQuickTapReleaseDate,
            now.timeIntervalSince(lastRelease) <= Self.doubleTapWindowSeconds
         {
-            isHandsFreeMode = true
-            isSessionActive = true
+            isPendingDoubleTap = true
             lastQuickTapReleaseDate = nil
-            onStart?()
-            return
+        } else {
+            isPendingDoubleTap = false
         }
 
         isHandsFreeMode = false
@@ -166,7 +177,22 @@ final class GlobalHotkeyMonitor {
         }
 
         guard isSessionActive else {
+            isPendingDoubleTap = false
             lastQuickTapReleaseDate = nil
+            return
+        }
+
+        if isPendingDoubleTap {
+            isPendingDoubleTap = false
+            if holdDuration <= Self.maxTapDurationSeconds {
+                // Both taps were quick: lock into hands-free mode and keep recording.
+                isHandsFreeMode = true
+                return
+            }
+            // Second press was a long hold: treat as normal push-to-talk release.
+            isSessionActive = false
+            lastQuickTapReleaseDate = nil
+            onFinish?()
             return
         }
 

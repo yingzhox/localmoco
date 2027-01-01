@@ -8,6 +8,7 @@ enum DictationHUDState: Equatable, Sendable {
     case listening(elapsedSeconds: Double, appName: String)
     case streaming(partialText: String, appName: String)
     case finalizing
+    case captured(appName: String, latencyMs: Int)
     case inserted(appName: String, latencyMs: Int)
     case privacyLocked(appName: String)
 }
@@ -113,6 +114,7 @@ struct TranscriptHistoryItem: Identifiable, Sendable {
 final class LocalmocoAppState {
     // Visual theme & HUD
     var finish: SteelFinish = .brushedSteel
+    var selectedSettingsTab: SettingsTab = .general
     var hudState: DictationHUDState = .idle
     var isHUDVisible: Bool = false
     var isHotkeyActive: Bool = false

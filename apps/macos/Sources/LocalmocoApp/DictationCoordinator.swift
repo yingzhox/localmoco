@@ -57,11 +57,6 @@ final class DictationCoordinator {
         self.permissions = permissions
         self.backend = backend
 
-        appState.availableMicrophones = AudioCaptureService.availableInputDeviceNames()
-        if let first = appState.availableMicrophones.first {
-            appState.selectedMicrophone = first
-        }
-
         permissions.onDidBecomeActive = { [weak self] in
             _ = self?.startHotkeyMonitoring()
         }
@@ -98,7 +93,7 @@ final class DictationCoordinator {
 
     func toggleHUD() {
         if let panel = hudPanel, panel.isVisible {
-            hideHUD()
+            hidePanelOnly()
             return
         }
         showHUD(autoDismiss: nil)
@@ -157,7 +152,7 @@ final class DictationCoordinator {
         appState.liveAmplitude = 0.0
 
         guard !samples.isEmpty else {
-            hideHUD()
+            resetAndHideHUD()
             return
         }
 
@@ -174,25 +169,34 @@ final class DictationCoordinator {
 
             let latencyMs = max(1, Int(Date().timeIntervalSince(finishStarted) * 1_000))
             guard let result else {
-                self.hideHUD()
+                self.resetAndHideHUD()
                 return
             }
 
-            if result.shouldInject {
-                _ = ActiveAppContextReader.injectText(result.cleanedText)
-            }
             self.appState.recordHistory(
                 appName: context.appName,
                 latencyMs: latencyMs,
                 rawText: result.rawText,
                 cleanedText: result.cleanedText
             )
-            self.appState.hudState = .inserted(appName: context.appName, latencyMs: latencyMs)
+
+            if result.shouldInject {
+                if ActiveAppContextReader.injectText(result.cleanedText) {
+                    self.appState.hudState = .inserted(appName: context.appName, latencyMs: latencyMs)
+                } else {
+                    self.appState.hudState = .captured(appName: context.appName, latencyMs: latencyMs)
+                }
+            } else {
+                self.appState.hudState = .captured(appName: context.appName, latencyMs: latencyMs)
+            }
             self.showHUD(autoDismiss: 1.1)
         }
     }
 
     private func cancelDictation() {
+        guard activeCaptureGeneration != nil || finishTask != nil || appState.hudState != .idle else {
+            return
+        }
         activeSessionID &+= 1
         activeCaptureGeneration = nil
         elapsedTimerTask?.cancel()
@@ -201,7 +205,7 @@ final class DictationCoordinator {
         finishTask = nil
         audioCapture.stopAndDiscard()
         activeContext = nil
-        hideHUD()
+        resetAndHideHUD()
     }
 
     private func startElapsedTicker(appName: String) {
@@ -225,11 +229,16 @@ final class DictationCoordinator {
         hudPanel = panel
         appState.isHUDVisible = true
         panel.show(placement: appState.hudPlacement, autoDismissAfter: autoDismiss) { [weak self] in
-            self?.hideHUD()
+            self?.resetAndHideHUD()
         }
     }
 
-    private func hideHUD() {
+    private func hidePanelOnly() {
+        hudPanel?.hide()
+        appState.isHUDVisible = false
+    }
+
+    private func resetAndHideHUD() {
         hudPanel?.hide()
         appState.isHUDVisible = false
         appState.hudState = .idle

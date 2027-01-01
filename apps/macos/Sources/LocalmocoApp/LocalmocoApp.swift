@@ -23,7 +23,7 @@ struct LocalmocoApp: App {
                     .font(.caption)
             } else {
                 Button("Enable Global Hotkey Permissions…") {
-                    openSettings()
+                    openSettings(tab: .privacy)
                 }
             }
 
@@ -86,7 +86,10 @@ struct LocalmocoApp: App {
         .defaultSize(width: 780, height: 520)
     }
 
-    private func openSettings() {
+    private func openSettings(tab: SettingsTab? = nil) {
+        if let tab {
+            appDelegate.coordinator.appState.selectedSettingsTab = tab
+        }
         openWindow(id: WindowID.settings)
         NSApp.activate(ignoringOtherApps: true)
     }

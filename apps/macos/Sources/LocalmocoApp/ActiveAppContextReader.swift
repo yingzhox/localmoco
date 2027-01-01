@@ -26,7 +26,9 @@ enum ActiveAppContextReader {
 
         let appID = frontApp.bundleIdentifier ?? ""
         let appName = frontApp.localizedName ?? "Unknown"
-        let surrounding = includeSurroundingText ? readFocusedTextSnippet() : nil
+        let surrounding = includeSurroundingText
+            ? readFocusedTextSnippet(expectedPID: frontApp.processIdentifier)
+            : nil
 
         return LocalAppContext(
             appID: appID,
@@ -47,8 +49,8 @@ enum ActiveAppContextReader {
         return injectViaPasteboardFallback(text)
     }
 
-    private static func readFocusedTextSnippet() -> String? {
-        guard AXIsProcessTrusted(), let focused = focusedUIElement() else { return nil }
+    private static func readFocusedTextSnippet(expectedPID: pid_t) -> String? {
+        guard AXIsProcessTrusted(), let focused = focusedUIElement(forPID: expectedPID) else { return nil }
 
         var selectedValue: CFTypeRef?
         if AXUIElementCopyAttributeValue(focused, kAXSelectedTextAttribute as CFString, &selectedValue) == .success,
@@ -66,7 +68,7 @@ enum ActiveAppContextReader {
             return nil
         }
 
-        // Slice up to `maxSurroundingChars` around the active caret when `kAXSelectedTextRangeAttribute` is available.
+        // Slice up to `maxSurroundingChars` before the active caret when `kAXSelectedTextRangeAttribute` is available.
         var rangeRef: CFTypeRef?
         if AXUIElementCopyAttributeValue(focused, kAXSelectedTextRangeAttribute as CFString, &rangeRef) == .success,
            let axVal = rangeRef,
@@ -77,12 +79,15 @@ enum ActiveAppContextReader {
             if AXValueGetValue(typedVal, .cfRange, &cfRange), cfRange.location >= 0 {
                 let utf16 = full.utf16
                 let caret = min(cfRange.location, utf16.count)
+                if caret == 0 {
+                    // Valid empty prefix at the start of the document; do not fall through to document tail.
+                    return nil
+                }
                 let startOffset = max(0, caret - maxSurroundingChars)
                 let startIdx = utf16.index(utf16.startIndex, offsetBy: startOffset)
                 let endIdx = utf16.index(utf16.startIndex, offsetBy: caret)
-                if let snippet = String(full[startIdx..<endIdx]) as String?, !snippet.isEmpty {
-                    return snippet
-                }
+                let snippet = String(full[startIdx..<endIdx])
+                return snippet.isEmpty ? nil : snippet
             }
         }
 
@@ -128,13 +133,12 @@ enum ActiveAppContextReader {
         vKeyDown.post(tap: .cghidEventTap)
         vKeyUp.post(tap: .cghidEventTap)
 
-        if !savedItems.isEmpty {
-            Task { @MainActor in
-                try? await Task.sleep(for: .milliseconds(220))
-                // Only restore if the user has not copied something else in the meantime.
-                guard pasteboard.changeCount == injectedChangeCount else { return }
-                restorePasteboard(pasteboard, items: savedItems)
-            }
+        // Always restore (or clear if initially empty) once the target app has processed ⌘V.
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(300))
+            // Only restore if the user has not copied something else in the meantime.
+            guard pasteboard.changeCount == injectedChangeCount else { return }
+            restorePasteboard(pasteboard, items: savedItems)
         }
         return true
     }
@@ -169,11 +173,15 @@ enum ActiveAppContextReader {
         }
     }
 
-    private static func focusedUIElement() -> AXUIElement? {
-        let systemWide = AXUIElementCreateSystemWide()
+    private static func focusedUIElement(forPID pid: pid_t? = nil) -> AXUIElement? {
+        let root: AXUIElement = if let pid {
+            AXUIElementCreateApplication(pid)
+        } else {
+            AXUIElementCreateSystemWide()
+        }
         var focusedRef: CFTypeRef?
         let status = AXUIElementCopyAttributeValue(
-            systemWide,
+            root,
             kAXFocusedUIElementAttribute as CFString,
             &focusedRef
         )

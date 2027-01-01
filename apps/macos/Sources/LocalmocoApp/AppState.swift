@@ -153,14 +153,83 @@ final class LocalmocoAppState {
     var soundCuesEnabled: Bool = true { didSet { persistIfReady() } }
     var launchAtLogin: Bool = true { didSet { persistIfReady() } }
 
-    // Voice & Audio
+    // Voice & Audio (Stage-0 Audio Frontend defaults)
     var selectedMicrophone: String = "System Default Microphone"
     var availableMicrophones: [String] = [
         "System Default Microphone",
     ]
     var languageMode: LanguageModeOption = .english
+    var clearVoiceEnabled: Bool = false { didSet { persistIfReady() } }
+    var selectedEnhancerModelID: String = "gtcrn-denoise" { didSet { persistIfReady() } }
+    var neuralVadEnabled: Bool = false { didSet { persistIfReady() } }
+    var selectedVadModelID: String = "silero-vad-v6" { didSet { persistIfReady() } }
+    var smartTurnEnabled: Bool = false { didSet { persistIfReady() } }
+    var selectedTurnModelID: String = "smart-turn-v3" { didSet { persistIfReady() } }
     var showAdvancedAudio: Bool = false
-    var vadSensitivity: Double = 0.75
+    var vadSensitivity: Double = 0.75 { didSet { persistIfReady() } }
+    var silenceTimeoutMs: Double = 1_200 { didSet { persistIfReady() } }
+
+    // Stage-0 Audio Frontend catalog (mirrors `BUILTIN_MODELS` in `crates/localmoco-core/src/models.rs`)
+    let enhancerModels: [ModelOption] = [
+        ModelOption(
+            id: "gtcrn-denoise",
+            name: "GTCRN Clear Voice",
+            languageTag: .languageAgnostic,
+            paramLabel: "48K",
+            sizeLabel: "0.5 MB",
+            ramMB: 7,
+            ramLabel: "7 MB",
+            runtimeLabel: "ONNX FP32",
+            latencyLabel: "0.41 ms",
+            licenseLabel: "MIT",
+            metrics: ModelMetrics(qualityScore: 4, speedScore: 5, qualityLabel: "-14.5pp WER", source: .measured)
+        ),
+        ModelOption(
+            id: "deepfilternet3",
+            name: "DeepFilterNet3",
+            languageTag: .languageAgnostic,
+            paramLabel: "2M",
+            sizeLabel: "8.6 MB",
+            ramMB: 21,
+            ramLabel: "21 MB",
+            runtimeLabel: "ONNX FP32",
+            latencyLabel: "0.22 ms",
+            licenseLabel: "MIT/Apache-2.0",
+            metrics: ModelMetrics(qualityScore: 5, speedScore: 5, qualityLabel: "-44dB floor", source: .measured)
+        ),
+    ]
+
+    let vadModels: [ModelOption] = [
+        ModelOption(
+            id: "silero-vad-v6",
+            name: "Silero VAD v6.3",
+            languageTag: .languageAgnostic,
+            paramLabel: "260K",
+            sizeLabel: "2.2 MB",
+            ramMB: 12,
+            ramLabel: "12 MB",
+            runtimeLabel: "ONNX FP32",
+            latencyLabel: "0.06 ms",
+            licenseLabel: "MIT",
+            metrics: ModelMetrics(qualityScore: 5, speedScore: 5, qualityLabel: "0.92 F1", source: .measured)
+        ),
+    ]
+
+    let turnModels: [ModelOption] = [
+        ModelOption(
+            id: "smart-turn-v3",
+            name: "Smart Turn v3.2",
+            languageTag: .multilingual,
+            paramLabel: "8M",
+            sizeLabel: "8.7 MB",
+            ramMB: 45,
+            ramLabel: "45 MB",
+            runtimeLabel: "ONNX INT8",
+            latencyLabel: "17 ms",
+            licenseLabel: "BSD-2-Clause",
+            metrics: ModelMetrics(qualityScore: 4, speedScore: 4, qualityLabel: "0.80 F1", source: .measured)
+        ),
+    ]
 
     // Models (mirrors `BUILTIN_MODELS` in `crates/localmoco-core/src/models.rs`)
     var selectedAsrModelID: String = "apple-speech-analyzer"
@@ -484,6 +553,36 @@ final class LocalmocoAppState {
             cloudEscalationThreshold = saved.cloudEscalationThreshold
             showRawASRInHistory = saved.showRawASRInHistory
             history = Array(saved.history.prefix(50))
+            if let savedClearVoice = saved.clearVoiceEnabled {
+                clearVoiceEnabled = savedClearVoice
+            }
+            if let savedEnhancer = saved.selectedEnhancerModelID,
+               enhancerModels.contains(where: { $0.id == savedEnhancer })
+            {
+                selectedEnhancerModelID = savedEnhancer
+            }
+            if let savedNeuralVad = saved.neuralVadEnabled {
+                neuralVadEnabled = savedNeuralVad
+            }
+            if let savedVad = saved.selectedVadModelID,
+               vadModels.contains(where: { $0.id == savedVad })
+            {
+                selectedVadModelID = savedVad
+            }
+            if let savedSmartTurn = saved.smartTurnEnabled {
+                smartTurnEnabled = savedSmartTurn
+            }
+            if let savedTurn = saved.selectedTurnModelID,
+               turnModels.contains(where: { $0.id == savedTurn })
+            {
+                selectedTurnModelID = savedTurn
+            }
+            if let savedSensitivity = saved.vadSensitivity {
+                vadSensitivity = min(0.95, max(0.1, savedSensitivity))
+            }
+            if let savedTimeout = saved.silenceTimeoutMs {
+                silenceTimeoutMs = Double(min(2_500, max(500, savedTimeout)))
+            }
             isHydrating = false
         }
     }
@@ -568,7 +667,15 @@ final class LocalmocoAppState {
             allowCloudBoost: allowCloudBoost,
             cloudEscalationThreshold: cloudEscalationThreshold,
             showRawASRInHistory: showRawASRInHistory,
-            history: historyOverride ?? history
+            history: historyOverride ?? history,
+            clearVoiceEnabled: clearVoiceEnabled,
+            selectedEnhancerModelID: selectedEnhancerModelID,
+            neuralVadEnabled: neuralVadEnabled,
+            selectedVadModelID: selectedVadModelID,
+            smartTurnEnabled: smartTurnEnabled,
+            selectedTurnModelID: selectedTurnModelID,
+            vadSensitivity: vadSensitivity,
+            silenceTimeoutMs: Int(silenceTimeoutMs.rounded())
         )
     }
 

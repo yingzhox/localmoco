@@ -16,9 +16,8 @@ use std::time::{Duration, Instant};
 
 use localmoco_core::{
     ActiveAppContext, AudioFrame, CleanupEngine, CleanupRequest, CoreError, DictationSession,
-    EnergyVad, FrameChunker, HybridCleanupEngine, LanguagePreference, MemoryTier, MetricSource,
-    ModelKind, PrivacyPolicy, RuleBasedCleanupEngine, TranscriptChunk, TranscriptionEngine,
-    VadEngine, VadState, models_by_kind,
+    FrameChunker, HybridCleanupEngine, LanguagePreference, MemoryTier, MetricSource, ModelKind,
+    PrivacyPolicy, RuleBasedCleanupEngine, TranscriptChunk, TranscriptionEngine, models_by_kind,
 };
 
 const TARGET_P50_MS: f64 = 400.0;
@@ -547,8 +546,17 @@ fn print_catalog() {
         "Model ID", "Kind", "SizeMB", "RAM MB", "Lat ms", "Q/S", "Quality", "Source", "RAM Tier"
     );
     println!("{}", "-".repeat(126));
-    for kind in [ModelKind::Asr, ModelKind::CleanupLlm] {
+    for kind in [
+        ModelKind::AudioEnhancement,
+        ModelKind::VoiceActivity,
+        ModelKind::TurnDetection,
+        ModelKind::Asr,
+        ModelKind::CleanupLlm,
+    ] {
         let kind_label = match kind {
+            ModelKind::AudioEnhancement => "Enhance",
+            ModelKind::VoiceActivity => "VAD",
+            ModelKind::TurnDetection => "Turn",
             ModelKind::Asr => "ASR",
             ModelKind::CleanupLlm => "Cleanup",
         };
@@ -626,7 +634,6 @@ fn run_one_case(case: &EvalCase, synthetic_pcm: &[f32], policy: &PrivacyPolicy) 
     let cleanup_elapsed = Rc::new(Cell::new(Duration::ZERO));
 
     let mut chunker = FrameChunker::new(16_000, 30);
-    let mut vad = EnergyVad::default();
     let mut session = DictationSession::new(
         TimedReplayAsr {
             transcript: case.simulated_asr_output,
@@ -639,6 +646,7 @@ fn run_one_case(case: &EvalCase, synthetic_pcm: &[f32], policy: &PrivacyPolicy) 
         },
         policy.clone(),
     )
+    .with_vad_gating(true)
     .with_language(case.language.clone());
 
     session
@@ -655,13 +663,9 @@ fn run_one_case(case: &EvalCase, synthetic_pcm: &[f32], policy: &PrivacyPolicy) 
         .expect("session start");
 
     for frame in chunker.push_samples(synthetic_pcm) {
-        if vad.classify(&frame) == VadState::Speech {
-            let _ = session.push_audio(&frame).expect("push audio");
-        }
+        let _ = session.push_audio(&frame).expect("push audio");
     }
-    if let Some(tail) = chunker.flush()
-        && vad.classify(&tail) == VadState::Speech
-    {
+    if let Some(tail) = chunker.flush() {
         let _ = session.push_audio(&tail).expect("push tail audio");
     }
 

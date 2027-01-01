@@ -79,9 +79,24 @@ bool localmoco_session_finish(
 void localmoco_session_cancel(LocalmocoSessionHandle *handle);
 
 /* Runs a raw transcript through `localmoco-core`'s cleanup & privacy routing policy.
- * `window_title` and newline-delimited `vocabulary_hints` are optional (may be NULL).
  * `*out_cleaned` is an owned UTF-8 string that must be freed with `localmoco_string_free`. */
 bool localmoco_cleanup_text(
+    const char *raw_text,
+    float confidence,
+    const char *app_id,
+    const char *app_name,
+    const char *surrounding_text,
+    uint8_t lang_mode,
+    bool allow_cloud_boost,
+    float cloud_threshold,
+    char **out_cleaned,
+    uint8_t *out_route
+);
+
+/* Extended cleanup entry point accepting optional `window_title` and newline-delimited
+ * `vocabulary_hints` (either may be NULL). Exported under a distinct symbol so stale
+ * static archives fail at link time instead of misinterpreting the ABI. */
+bool localmoco_cleanup_text_v2(
     const char *raw_text,
     float confidence,
     const char *app_id,

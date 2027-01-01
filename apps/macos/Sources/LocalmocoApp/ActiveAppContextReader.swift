@@ -41,7 +41,8 @@ enum ActiveAppContextReader {
         let appName = frontApp.localizedName ?? "Unknown"
         let isTrusted = AXIsProcessTrusted()
         let focused = isTrusted ? focusedUIElement(forPID: pid) : nil
-        let windowTitle = (isTrusted && includeWindowTitle) ? focusedWindowTitle(forPID: pid) : nil
+        let shouldReadWindowTitle = isTrusted && includeWindowTitle && isSupportedCodeEditor(bundleID: appID)
+        let windowTitle = shouldReadWindowTitle ? focusedWindowTitle(forPID: pid) : nil
         let surrounding = includeSurroundingText ? readFocusedTextSnippet(focused: focused) : nil
 
         return LocalAppContext(
@@ -132,6 +133,37 @@ enum ActiveAppContextReader {
             text as CFTypeRef
         )
         return result == .success
+    }
+
+    /// Restricts window-title symbol extraction to recognized IDEs, code editors, and terminals
+    /// so prose apps (e.g. Mail, Safari, Notes) never turn ordinary titles into vocabulary hints.
+    private static func isSupportedCodeEditor(bundleID: String) -> Bool {
+        guard !bundleID.isEmpty else { return false }
+        let lower = bundleID.lowercased()
+        let exactIDs: Set<String> = [
+            "com.todesktop.230313mzl4w4u92", // Cursor
+            "com.todesktop.cursor",
+            "com.microsoft.vscode",
+            "com.microsoft.vscodeinsiders",
+            "com.vscodium",
+            "com.apple.dt.xcode",
+            "dev.zed.zed",
+            "dev.zed.zed-preview",
+            "com.exafunction.windsurf",
+            "com.google.antigravity",
+            "com.mitchellh.ghostty",
+            "com.apple.terminal",
+            "com.googlecode.iterm2",
+            "dev.warp.warp-stable",
+            "org.alacritty",
+            "net.kovidgoyal.kitty",
+            "com.github.wez.wezterm",
+            "com.panic.nova",
+        ]
+        if exactIDs.contains(lower) {
+            return true
+        }
+        return lower.hasPrefix("com.jetbrains.") || lower.hasPrefix("com.sublimetext.")
     }
 
     private static func focusedWindowTitle(forPID pid: pid_t) -> String? {

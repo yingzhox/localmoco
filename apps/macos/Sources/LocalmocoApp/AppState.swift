@@ -214,6 +214,7 @@ final class LocalmocoAppState {
     // History
     var showRawASRInHistory: Bool = false { didSet { persistIfReady() } }
     var history: [TranscriptHistoryItem] = [] { didSet { persistIfReady() } }
+    var historyErrorMessage: String?
 
     init(store: LocalmocoStore = .shared) {
         self.store = store
@@ -268,34 +269,49 @@ final class LocalmocoAppState {
             rawText: rawText,
             cleanedText: cleanedText
         )
-        history.insert(item, at: 0)
-        if history.count > 50 {
-            history.removeLast(history.count - 50)
+        historyErrorMessage = nil
+        // Single capped assignment publishes exactly one snapshot to the background writer.
+        history = Array(([item] + history).prefix(50))
+    }
+
+    @discardableResult
+    func clearHistory() -> Bool {
+        let clearedSnapshot = makePersistedSnapshot(historyOverride: [])
+        do {
+            try store.saveSync(clearedSnapshot)
+            isHydrating = true
+            history = []
+            isHydrating = false
+            historyErrorMessage = nil
+            return true
+        } catch {
+            historyErrorMessage = "Could not clear saved history: \(error.localizedDescription)"
+            return false
         }
     }
 
-    func clearHistory() {
-        history.removeAll()
+    private func makePersistedSnapshot(
+        historyOverride: [TranscriptHistoryItem]? = nil
+    ) -> PersistedAppState {
+        PersistedAppState(
+            finishRawValue: finish.rawValue,
+            hudPlacementRawValue: hudPlacement.rawValue,
+            showLiveWordsInHUD: showLiveWordsInHUD,
+            soundCuesEnabled: soundCuesEnabled,
+            launchAtLogin: launchAtLogin,
+            adaptiveAppTone: adaptiveAppTone,
+            surroundingCaretContext: surroundingCaretContext,
+            ideSymbolHints: ideSymbolHints,
+            customVocabulary: customVocabulary,
+            allowCloudBoost: allowCloudBoost,
+            cloudEscalationThreshold: cloudEscalationThreshold,
+            showRawASRInHistory: showRawASRInHistory,
+            history: historyOverride ?? history
+        )
     }
 
     private func persistIfReady() {
         guard !isHydrating else { return }
-        store.save(
-            PersistedAppState(
-                finishRawValue: finish.rawValue,
-                hudPlacementRawValue: hudPlacement.rawValue,
-                showLiveWordsInHUD: showLiveWordsInHUD,
-                soundCuesEnabled: soundCuesEnabled,
-                launchAtLogin: launchAtLogin,
-                adaptiveAppTone: adaptiveAppTone,
-                surroundingCaretContext: surroundingCaretContext,
-                ideSymbolHints: ideSymbolHints,
-                customVocabulary: customVocabulary,
-                allowCloudBoost: allowCloudBoost,
-                cloudEscalationThreshold: cloudEscalationThreshold,
-                showRawASRInHistory: showRawASRInHistory,
-                history: history
-            )
-        )
+        store.saveAsync(makePersistedSnapshot())
     }
 }

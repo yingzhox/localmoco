@@ -63,7 +63,7 @@ enum LocalmocoCore {
                     withOptionalCString(context.surroundingText) { surroundingPtr in
                         withOptionalCString(context.windowTitle) { windowTitlePtr in
                             withOptionalCString(joinedHints) { hintsPtr in
-                                localmoco_cleanup_text(
+                                localmoco_cleanup_text_v2(
                                     rawPtr,
                                     confidence,
                                     appIDPtr,

@@ -116,7 +116,15 @@ struct PreparedHint<'a> {
     display: &'a str,
     lower: String,
     alnum_lower: String,
+    words_lower: Vec<String>,
     has_internal_boundary: bool,
+}
+
+fn unicode_alnum_lower(text: &str) -> String {
+    text.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
 }
 
 fn prepare_hints(hints: &[String]) -> Vec<PreparedHint<'_>> {
@@ -124,24 +132,24 @@ fn prepare_hints(hints: &[String]) -> Vec<PreparedHint<'_>> {
         .iter()
         .filter_map(|hint| {
             let trimmed = hint.trim();
-            if trimmed.len() < 2 {
+            if trimmed.chars().count() < 2 {
                 return None;
             }
-            let alnum_lower: String = trimmed
-                .chars()
-                .filter(char::is_ascii_alphanumeric)
-                .map(|c| c.to_ascii_lowercase())
-                .collect();
-            if alnum_lower.len() < 2 {
+            let alnum_lower = unicode_alnum_lower(trimmed);
+            if alnum_lower.chars().count() < 2 {
                 return None;
             }
-            let has_internal_boundary = trimmed.contains(['-', '_', '.'])
-                || (trimmed.chars().any(|c| c.is_ascii_lowercase())
-                    && trimmed.chars().skip(1).any(|c| c.is_ascii_uppercase()));
+            let words_lower: Vec<String> =
+                trimmed.split_whitespace().map(str::to_lowercase).collect();
+            let has_internal_boundary = words_lower.len() == 1
+                && (trimmed.contains(['-', '_', '.'])
+                    || (trimmed.chars().any(|c| c.is_ascii_lowercase())
+                        && trimmed.chars().skip(1).any(|c| c.is_ascii_uppercase())));
             Some(PreparedHint {
                 display: trimmed,
-                lower: trimmed.to_ascii_lowercase(),
+                lower: trimmed.to_lowercase(),
                 alnum_lower,
+                words_lower,
                 has_internal_boundary,
             })
         })
@@ -163,63 +171,96 @@ fn split_token_affixes(token: &str) -> (&str, &str, &str) {
     (&token[..start], &token[start..end], &token[end..])
 }
 
+/// Validates that `tokens[start..start + span]` forms a clean multi-word span with no
+/// internal punctuation breaks, returning `(first_lead, last_trail, cores)` when valid.
+fn extract_clean_span<'a>(
+    tokens: &[&'a str],
+    start: usize,
+    span: usize,
+) -> Option<(&'a str, &'a str, Vec<&'a str>)> {
+    if span < 2 || start + span > tokens.len() {
+        return None;
+    }
+    let (first_lead, first_core, first_trail) = split_token_affixes(tokens[start]);
+    if first_core.is_empty() || !first_trail.is_empty() {
+        return None;
+    }
+
+    let mut cores = Vec::with_capacity(span);
+    cores.push(first_core);
+
+    let mut last_trail = "";
+    for offset in 1..span {
+        let (lead, core, trail) = split_token_affixes(tokens[start + offset]);
+        if core.is_empty() || !lead.is_empty() {
+            return None;
+        }
+        if offset + 1 < span && !trail.is_empty() {
+            return None;
+        }
+        cores.push(core);
+        last_trail = trail;
+    }
+
+    Some((first_lead, last_trail, cores))
+}
+
 fn apply_vocabulary_hints(tokens: &[&str], hints: &[String]) -> Vec<String> {
     let prepared = prepare_hints(hints);
     if prepared.is_empty() {
         return tokens.iter().map(|t| (*t).to_string()).collect();
     }
 
+    let max_phrase_len = prepared
+        .iter()
+        .map(|h| h.words_lower.len())
+        .max()
+        .unwrap_or(1)
+        .max(3);
+
     let mut out = Vec::with_capacity(tokens.len());
     let mut i = 0;
 
     while i < tokens.len() {
-        // Try multi-word spoken identifier matches (longest first: 3 words, then 2 words).
+        // 1. Try multi-word matches longest-first: exact whitespace-delimited custom phrases
+        //    (any length) and 2-3 word spoken-space identifier matches (camelCase/kebab/snake).
         let mut matched_span = false;
-        for span in [3_usize, 2_usize] {
-            if i + span > tokens.len() {
+        let upper_span = max_phrase_len.min(tokens.len() - i);
+        for span in (2..=upper_span).rev() {
+            let Some((first_lead, last_trail, cores)) = extract_clean_span(tokens, i, span) else {
                 continue;
-            }
-            let (first_lead, first_core, first_trail) = split_token_affixes(tokens[i]);
-            if first_core.is_empty() || !first_trail.is_empty() {
-                continue;
-            }
+            };
 
-            let mut valid_span = true;
-            let mut combined = first_core
-                .chars()
-                .filter(char::is_ascii_alphanumeric)
-                .map(|c| c.to_ascii_lowercase())
-                .collect::<String>();
-
-            let mut last_trail = "";
-            for offset in 1..span {
-                let (lead, core, trail) = split_token_affixes(tokens[i + offset]);
-                if core.is_empty() || !lead.is_empty() {
-                    valid_span = false;
-                    break;
-                }
-                if offset + 1 < span && !trail.is_empty() {
-                    valid_span = false;
-                    break;
-                }
-                for c in core.chars().filter(char::is_ascii_alphanumeric) {
-                    combined.push(c.to_ascii_lowercase());
-                }
-                last_trail = trail;
-            }
-
-            if !valid_span || combined.is_empty() {
-                continue;
-            }
-
-            if let Some(hint) = prepared
-                .iter()
-                .find(|h| h.has_internal_boundary && h.alnum_lower == combined)
-            {
+            // 1a. Exact word-by-word case-insensitive match for multi-word custom phrases.
+            if let Some(hint) = prepared.iter().find(|h| {
+                h.words_lower.len() == span
+                    && h.words_lower
+                        .iter()
+                        .zip(cores.iter())
+                        .all(|(hw, core)| hw == &core.to_lowercase())
+            }) {
                 out.push(format!("{first_lead}{}{last_trail}", hint.display));
                 i += span;
                 matched_span = true;
                 break;
+            }
+
+            // 1b. Spoken-space identifier match (2-3 words) preserving all Unicode alphanumerics.
+            if span <= 3 {
+                let mut combined = String::new();
+                for core in &cores {
+                    combined.push_str(&unicode_alnum_lower(core));
+                }
+                if !combined.is_empty()
+                    && let Some(hint) = prepared
+                        .iter()
+                        .find(|h| h.has_internal_boundary && h.alnum_lower == combined)
+                {
+                    out.push(format!("{first_lead}{}{last_trail}", hint.display));
+                    i += span;
+                    matched_span = true;
+                    break;
+                }
             }
         }
 
@@ -227,21 +268,19 @@ fn apply_vocabulary_hints(tokens: &[&str], hints: &[String]) -> Vec<String> {
             continue;
         }
 
-        // Single-token case-insensitive match preserving leading/trailing punctuation.
+        // 2. Single-token case-insensitive match preserving leading/trailing punctuation
+        //    and all Unicode alphanumeric characters.
         let (lead, core, trail) = split_token_affixes(tokens[i]);
         if !core.is_empty() {
-            let core_lower = core.to_ascii_lowercase();
-            let core_alnum: String = core
-                .chars()
-                .filter(char::is_ascii_alphanumeric)
-                .map(|c| c.to_ascii_lowercase())
-                .collect();
+            let core_lower = core.to_lowercase();
+            let core_alnum = unicode_alnum_lower(core);
 
             if let Some(hint) = prepared.iter().find(|h| {
-                h.lower == core_lower
-                    || (h.has_internal_boundary
-                        && !core_alnum.is_empty()
-                        && h.alnum_lower == core_alnum)
+                h.words_lower.len() == 1
+                    && (h.lower == core_lower
+                        || (h.has_internal_boundary
+                            && !core_alnum.is_empty()
+                            && h.alnum_lower == core_alnum))
             }) {
                 out.push(format!("{lead}{}{trail}", hint.display));
                 i += 1;
@@ -409,6 +448,49 @@ mod tests {
         assert_eq!(
             RuleBasedCleanupEngine.clean(&req).expect("punct boundary"),
             "Localmoco, core is fast."
+        );
+    }
+
+    #[test]
+    fn rule_engine_preserves_non_ascii_text_during_vocabulary_matching() {
+        let ctx = ActiveAppContext {
+            vocabulary_hints: vec!["DictationSession".to_string(), "UniFFI".to_string()],
+            ..ActiveAppContext::default()
+        };
+        let lang = LanguagePreference::default();
+        let req = CleanupRequest {
+            raw_text: "dictation 你好 session and 你好uniffi",
+            confidence: 0.95,
+            context: &ctx,
+            language: &lang,
+            route: CleanupRoute::Local,
+        };
+        assert_eq!(
+            RuleBasedCleanupEngine.clean(&req).expect("unicode safe"),
+            "dictation 你好 session and 你好uniffi"
+        );
+    }
+
+    #[test]
+    fn rule_engine_matches_spaced_custom_vocabulary_phrases_of_any_length() {
+        let ctx = ActiveAppContext {
+            vocabulary_hints: vec![
+                "Acme Research".to_string(),
+                "Google Cloud Platform API".to_string(),
+            ],
+            ..ActiveAppContext::default()
+        };
+        let lang = LanguagePreference::default();
+        let req = CleanupRequest {
+            raw_text: "talk to acme research about google cloud platform api!",
+            confidence: 0.95,
+            context: &ctx,
+            language: &lang,
+            route: CleanupRoute::Local,
+        };
+        assert_eq!(
+            RuleBasedCleanupEngine.clean(&req).expect("spaced phrase"),
+            "talk to Acme Research about Google Cloud Platform API!"
         );
     }
 }

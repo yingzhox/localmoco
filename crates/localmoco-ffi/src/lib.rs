@@ -424,7 +424,6 @@ pub unsafe extern "C" fn localmoco_session_cancel(handle: *mut LocalmocoSessionH
 /// Runs a raw transcript through `localmoco-core`'s cleanup engine and privacy routing policy.
 ///
 /// Always initializes `*out_cleaned = NULL` before returning `false` on error.
-/// `window_title` and newline-delimited `vocabulary_hints` are optional (may be null).
 ///
 /// # Safety
 /// String input pointers must each be null or valid NUL-terminated C strings.
@@ -433,6 +432,49 @@ pub unsafe extern "C" fn localmoco_session_cancel(handle: *mut LocalmocoSessionH
 #[allow(unsafe_code, clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn localmoco_cleanup_text(
+    raw_text: *const c_char,
+    confidence: f32,
+    app_id: *const c_char,
+    app_name: *const c_char,
+    surrounding_text: *const c_char,
+    lang_mode: u8,
+    allow_cloud_boost: bool,
+    cloud_threshold: f32,
+    out_cleaned: *mut *mut c_char,
+    out_route: *mut u8,
+) -> bool {
+    // SAFETY: Caller guarantees all pointer invariants required by `localmoco_cleanup_text_v2`.
+    unsafe {
+        localmoco_cleanup_text_v2(
+            raw_text,
+            confidence,
+            app_id,
+            app_name,
+            surrounding_text,
+            ptr::null(),
+            ptr::null(),
+            lang_mode,
+            allow_cloud_boost,
+            cloud_threshold,
+            out_cleaned,
+            out_route,
+        )
+    }
+}
+
+/// Extended cleanup entry point accepting optional `window_title` and newline-delimited
+/// `vocabulary_hints` (either may be null). Exported as a distinct symbol so stale static
+/// archives fail at link time instead of silently mismatching the C ABI.
+///
+/// Always initializes `*out_cleaned = NULL` before returning `false` on error.
+///
+/// # Safety
+/// String input pointers must each be null or valid NUL-terminated C strings.
+/// Any non-null output pointer must be valid and writable; any non-null string written to
+/// `out_cleaned` must be freed with [`localmoco_string_free`].
+#[allow(unsafe_code, clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn localmoco_cleanup_text_v2(
     raw_text: *const c_char,
     confidence: f32,
     app_id: *const c_char,
@@ -458,16 +500,17 @@ pub unsafe extern "C" fn localmoco_cleanup_text(
         let Some(raw) = (unsafe { c_str_to_string(raw_text) }) else {
             return false;
         };
-        let custom_vocab: Vec<String> = unsafe { c_str_to_string(vocabulary_hints) }
-            .map(|raw_hints| {
+        let custom_vocab: Vec<String> =
+            if let Some(raw_hints) = unsafe { c_str_to_string(vocabulary_hints) } {
                 raw_hints
                     .lines()
                     .map(str::trim)
                     .filter(|line| !line.is_empty())
                     .map(ToOwned::to_owned)
                     .collect()
-            })
-            .unwrap_or_default();
+            } else {
+                Vec::new()
+            };
         let title = unsafe { c_str_to_string(window_title) };
         let merged_hints = merge_vocabulary_hints(&custom_vocab, title.as_deref());
 
@@ -644,7 +687,7 @@ mod tests {
         let mut route: u8 = 99;
 
         unsafe {
-            assert!(localmoco_cleanup_text(
+            assert!(localmoco_cleanup_text_v2(
                 raw.as_ptr(),
                 0.50,
                 ghostty.as_ptr(),

@@ -11,6 +11,11 @@ pub enum CoreError {
         expected_hz: u32,
         actual_hz: u32,
     },
+    ChecksumMismatch {
+        expected: String,
+        actual: String,
+    },
+    UnknownModel(String),
     EngineFailure(String),
 }
 
@@ -27,6 +32,13 @@ impl fmt::Display for CoreError {
                 f,
                 "unsupported audio sample rate: expected {expected_hz} Hz, got {actual_hz} Hz"
             ),
+            Self::ChecksumMismatch { expected, actual } => {
+                write!(
+                    f,
+                    "model checksum mismatch: expected {expected}, got {actual}"
+                )
+            }
+            Self::UnknownModel(id) => write!(f, "unknown model identifier: {id}"),
             Self::EngineFailure(msg) => write!(f, "engine failure: {msg}"),
         }
     }

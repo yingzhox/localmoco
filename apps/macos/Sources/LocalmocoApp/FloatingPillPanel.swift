@@ -35,7 +35,11 @@ final class FloatingPillPanel: NSPanel {
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
 
-    func show(placement: HUDPlacementOption, autoDismissAfter seconds: Double? = nil) {
+    func show(
+        placement: HUDPlacementOption,
+        autoDismissAfter seconds: Double? = nil,
+        onAutoDismiss: (@MainActor () -> Void)? = nil
+    ) {
         autoDismissTask?.cancel()
         autoDismissTask = nil
 
@@ -53,6 +57,7 @@ final class FloatingPillPanel: NSPanel {
                 try? await Task.sleep(for: .seconds(seconds))
                 guard !Task.isCancelled else { return }
                 self?.hide()
+                onAutoDismiss?()
             }
         }
     }

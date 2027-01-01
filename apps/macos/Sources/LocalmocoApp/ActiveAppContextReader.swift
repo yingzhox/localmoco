@@ -1,0 +1,184 @@
+import AppKit
+import ApplicationServices
+import CoreGraphics
+
+/// Strictly local snapshot of the frontmost macOS application at dictation start.
+struct LocalAppContext: Sendable {
+    let appID: String
+    let appName: String
+    let surroundingText: String?
+}
+
+/// Reads active-application context and injects cleaned dictation text via `AXUIElement`,
+/// falling back to a privacy-safe (`currentHostOnly` + transient/concealed) `⌘V` paste
+/// when direct AX insertion is unsupported.
+@MainActor
+enum ActiveAppContextReader {
+    private static let maxSurroundingChars = 200
+    private static let vKeyVirtualCode: CGKeyCode = 9
+    private static let transientPasteboardType = NSPasteboard.PasteboardType("org.nspasteboard.TransientType")
+    private static let concealedPasteboardType = NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType")
+
+    static func captureSnapshot(includeSurroundingText: Bool) -> LocalAppContext {
+        guard let frontApp = NSWorkspace.shared.frontmostApplication else {
+            return LocalAppContext(appID: "", appName: "Unknown", surroundingText: nil)
+        }
+
+        let appID = frontApp.bundleIdentifier ?? ""
+        let appName = frontApp.localizedName ?? "Unknown"
+        let surrounding = includeSurroundingText ? readFocusedTextSnippet() : nil
+
+        return LocalAppContext(
+            appID: appID,
+            appName: appName,
+            surroundingText: surrounding
+        )
+    }
+
+    /// Injects `text` at the current cursor position.
+    /// Returns `true` only if inserted via Accessibility or a trusted synthetic `⌘V`.
+    @discardableResult
+    static func injectText(_ text: String) -> Bool {
+        guard !text.isEmpty, AXIsProcessTrusted() else { return false }
+
+        if injectViaAccessibility(text) {
+            return true
+        }
+        return injectViaPasteboardFallback(text)
+    }
+
+    private static func readFocusedTextSnippet() -> String? {
+        guard AXIsProcessTrusted(), let focused = focusedUIElement() else { return nil }
+
+        var selectedValue: CFTypeRef?
+        if AXUIElementCopyAttributeValue(focused, kAXSelectedTextAttribute as CFString, &selectedValue) == .success,
+           let selected = selectedValue as? String,
+           !selected.isEmpty
+        {
+            return String(selected.prefix(maxSurroundingChars))
+        }
+
+        var fullValue: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(focused, kAXValueAttribute as CFString, &fullValue) == .success,
+              let full = fullValue as? String,
+              !full.isEmpty
+        else {
+            return nil
+        }
+
+        // Slice up to `maxSurroundingChars` around the active caret when `kAXSelectedTextRangeAttribute` is available.
+        var rangeRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(focused, kAXSelectedTextRangeAttribute as CFString, &rangeRef) == .success,
+           let axVal = rangeRef,
+           CFGetTypeID(axVal) == AXValueGetTypeID()
+        {
+            let typedVal = unsafeDowncast(axVal as AnyObject, to: AXValue.self)
+            var cfRange = CFRange(location: 0, length: 0)
+            if AXValueGetValue(typedVal, .cfRange, &cfRange), cfRange.location >= 0 {
+                let utf16 = full.utf16
+                let caret = min(cfRange.location, utf16.count)
+                let startOffset = max(0, caret - maxSurroundingChars)
+                let startIdx = utf16.index(utf16.startIndex, offsetBy: startOffset)
+                let endIdx = utf16.index(utf16.startIndex, offsetBy: caret)
+                if let snippet = String(full[startIdx..<endIdx]) as String?, !snippet.isEmpty {
+                    return snippet
+                }
+            }
+        }
+
+        return String(full.suffix(maxSurroundingChars))
+    }
+
+    private static func injectViaAccessibility(_ text: String) -> Bool {
+        guard let focused = focusedUIElement() else { return false }
+        let result = AXUIElementSetAttributeValue(
+            focused,
+            kAXSelectedTextAttribute as CFString,
+            text as CFTypeRef
+        )
+        return result == .success
+    }
+
+    private static func injectViaPasteboardFallback(_ text: String) -> Bool {
+        guard let source = CGEventSource(stateID: .hidSystemState),
+              let vKeyDown = CGEvent(keyboardEventSource: source, virtualKey: vKeyVirtualCode, keyDown: true),
+              let vKeyUp = CGEvent(keyboardEventSource: source, virtualKey: vKeyVirtualCode, keyDown: false)
+        else {
+            return false
+        }
+
+        let pasteboard = NSPasteboard.general
+        let savedItems = snapshotPasteboard(pasteboard)
+
+        // Prevent Universal Clipboard / Handoff from syncing dictated text off-device,
+        // and mark as transient/concealed so third-party clipboard managers ignore it.
+        pasteboard.prepareForNewContents(with: .currentHostOnly)
+        let item = NSPasteboardItem()
+        item.setString(text, forType: .string)
+        item.setData(Data(), forType: transientPasteboardType)
+        item.setData(Data(), forType: concealedPasteboardType)
+        guard pasteboard.writeObjects([item]) else {
+            restorePasteboard(pasteboard, items: savedItems)
+            return false
+        }
+
+        let injectedChangeCount = pasteboard.changeCount
+        vKeyDown.flags = .maskCommand
+        vKeyUp.flags = .maskCommand
+        vKeyDown.post(tap: .cghidEventTap)
+        vKeyUp.post(tap: .cghidEventTap)
+
+        if !savedItems.isEmpty {
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(220))
+                // Only restore if the user has not copied something else in the meantime.
+                guard pasteboard.changeCount == injectedChangeCount else { return }
+                restorePasteboard(pasteboard, items: savedItems)
+            }
+        }
+        return true
+    }
+
+    private static func snapshotPasteboard(_ pasteboard: NSPasteboard) -> [[NSPasteboard.PasteboardType: Data]] {
+        guard let items = pasteboard.pasteboardItems else { return [] }
+        return items.map { item in
+            var dict: [NSPasteboard.PasteboardType: Data] = [:]
+            for type in item.types {
+                if let data = item.data(forType: type) {
+                    dict[type] = data
+                }
+            }
+            return dict
+        }
+    }
+
+    private static func restorePasteboard(
+        _ pasteboard: NSPasteboard,
+        items: [[NSPasteboard.PasteboardType: Data]]
+    ) {
+        pasteboard.clearContents()
+        let restored: [NSPasteboardItem] = items.map { dict in
+            let item = NSPasteboardItem()
+            for (type, data) in dict {
+                item.setData(data, forType: type)
+            }
+            return item
+        }
+        if !restored.isEmpty {
+            pasteboard.writeObjects(restored)
+        }
+    }
+
+    private static func focusedUIElement() -> AXUIElement? {
+        let systemWide = AXUIElementCreateSystemWide()
+        var focusedRef: CFTypeRef?
+        let status = AXUIElementCopyAttributeValue(
+            systemWide,
+            kAXFocusedUIElementAttribute as CFString,
+            &focusedRef
+        )
+        guard status == .success, let ref = focusedRef else { return nil }
+        guard CFGetTypeID(ref) == AXUIElementGetTypeID() else { return nil }
+        return unsafeDowncast(ref as AnyObject, to: AXUIElement.self)
+    }
+}

@@ -182,6 +182,25 @@ impl ModelStore {
         Ok(final_path)
     }
 
+    /// Streams model bytes from an existing local file (e.g. a downloaded temporary file)
+    /// into the verified cache via [`Self::install_from_reader`].
+    pub fn install_from_file(
+        &self,
+        descriptor: &ModelDescriptor,
+        source_path: &Path,
+        expected_sha256: Option<&str>,
+    ) -> Result<PathBuf, CoreError> {
+        // Resolve the authoritative digest before opening or touching the cache.
+        let authoritative = resolve_expected_sha256(descriptor, expected_sha256)?;
+        let file = File::open(source_path).map_err(|err| {
+            CoreError::EngineFailure(format!(
+                "failed to open downloaded model `{}`: {err}",
+                source_path.display()
+            ))
+        })?;
+        self.install_from_reader(descriptor, file, Some(&authoritative))
+    }
+
     /// Removes a cached model directory if present, returning `true` when deleted.
     /// Maps only `NotFound` to `Ok(false)` and propagates other I/O errors.
     pub fn remove(&self, model_id: &str) -> Result<bool, CoreError> {
@@ -376,6 +395,20 @@ mod tests {
         assert!(store.remove(parakeet.id).expect("remove"));
         assert!(!store.remove(parakeet.id).expect("second remove"));
         assert_eq!(store.total_cached_bytes(), 0);
+
+        // File-based install streams from an existing temp file and verifies checksum.
+        let staged = dir.0.join("download.tmp");
+        fs::write(&staged, payload).expect("write temp download");
+        let installed_from_file = store
+            .install_from_file(parakeet, &staged, Some(&digest))
+            .expect("install from file ok");
+        assert_eq!(
+            store.status(parakeet).expect("status after file install"),
+            ModelInstallStatus::Installed {
+                path: installed_from_file,
+                size_bytes: payload.len() as u64,
+            }
+        );
     }
 
     #[test]

@@ -396,8 +396,11 @@ struct SettingsView: View {
                                                 .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
                                         }
                                     }
+                                    if let metrics = model.metrics {
+                                        modelMetricsStrip(model: model, metrics: metrics, palette: palette)
+                                    }
                                     Text(model.summaryLine)
-                                        .font(.system(size: 12))
+                                        .font(.system(size: 11))
                                         .foregroundStyle(palette.textMuted)
                                     if case let .limited(reason) = verdict {
                                         Text("Limited: \(reason)")
@@ -773,6 +776,74 @@ struct SettingsView: View {
         case .compatible: palette.textSecondary
         case .limited: palette.statusWarning
         case .incompatible: palette.statusError
+        }
+    }
+
+    private func modelMetricsStrip(
+        model: ModelOption,
+        metrics: ModelMetrics,
+        palette: FinishPalette
+    ) -> some View {
+        let ramTint: Color = model.ramMB >= 1000
+            ? palette.statusError
+            : (model.meetsRamTarget ? palette.statusVerified : palette.statusWarning)
+
+        return HStack(spacing: 12) {
+            metricPipCell(
+                label: "Q",
+                score: metrics.qualityScore,
+                value: metrics.qualityLabel,
+                fill: palette.accentFill,
+                palette: palette
+            )
+            metricPipCell(
+                label: "S",
+                score: metrics.speedScore,
+                value: model.latencyLabel,
+                fill: palette.accentFill,
+                palette: palette
+            )
+            metricPipCell(
+                label: "RAM",
+                score: model.ramScore,
+                value: model.ramLabel,
+                fill: ramTint,
+                palette: palette
+            )
+            if metrics.source == .reference {
+                Text("Ref")
+                    .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                    .foregroundStyle(palette.textMuted)
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 1)
+                    .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
+    private func metricPipCell(
+        label: String,
+        score: Int,
+        value: String,
+        fill: Color,
+        palette: FinishPalette
+    ) -> some View {
+        HStack(spacing: 4) {
+            Text(label)
+                .font(.system(size: 10, weight: .medium, design: .monospaced))
+                .foregroundStyle(palette.textMuted)
+            HStack(spacing: 2) {
+                ForEach(1 ... 5, id: \.self) { index in
+                    RoundedRectangle(cornerRadius: 1, style: .continuous)
+                        .fill(index <= score ? fill : Color.white.opacity(0.11))
+                        .frame(width: 4, height: 7)
+                }
+            }
+            Text(value)
+                .font(.system(size: 10.5, design: .monospaced))
+                .foregroundStyle(palette.textSecondary)
+                .lineLimit(1)
         }
     }
 

@@ -89,6 +89,45 @@ pub enum CompatibilityStatus {
     Incompatible { reason: String },
 }
 
+/// Origin of a model's catalog benchmark metrics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetricSource {
+    /// Measured locally on Apple Silicon in Localmoco's benchmark harness.
+    Measured,
+    /// Derived from published upstream/leaderboard benchmarks (not yet run locally).
+    Reference,
+    /// Deterministic rule-based baseline (`localmoco-bench`).
+    Baseline,
+}
+
+/// Concise quality & speed ratings displayed in model catalog selectors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModelMetrics {
+    /// Quality tier from `1` (basic) to `5` (best-in-tier).
+    pub quality_score: u8,
+    /// Speed tier from `1` (slowest) to `5` (fastest), derived from p50 latency.
+    pub speed_score: u8,
+    /// Short headline quality figure (e.g. `"2.1% WER"` or `"75% EN ZER"`).
+    pub quality_label: &'static str,
+    /// Provenance indicating whether figures are locally measured or published reference data.
+    pub source: MetricSource,
+}
+
+/// Active memory bucket aligned with Localmoco's `<500 MB` product target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryTier {
+    /// Zero-weight deterministic rules or OS-managed framework assets.
+    Minimal,
+    /// Under 250 MB active RAM.
+    Light,
+    /// 250–499 MB active RAM (meets `<500 MB` target).
+    Target,
+    /// 500–999 MB active RAM (exceeds ideal `<500 MB` target).
+    Heavy,
+    /// 1 GB+ active RAM.
+    HighRam,
+}
+
 /// Declarative metadata for an ASR or cleanup model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ModelDescriptor {
@@ -105,6 +144,34 @@ pub struct ModelDescriptor {
     pub typical_latency_ms: u32,
     pub license: &'static str,
     pub sha256: Option<&'static str>,
+    /// Concise quality & speed metrics for at-a-glance catalog display.
+    pub metrics: Option<ModelMetrics>,
+}
+
+impl ModelDescriptor {
+    /// Classifies `active_ram_mb` against the `<500 MB` active RAM product target.
+    #[must_use]
+    pub const fn memory_tier(&self) -> MemoryTier {
+        match self.active_ram_mb {
+            0 => MemoryTier::Minimal,
+            1..=249 => MemoryTier::Light,
+            250..=499 => MemoryTier::Target,
+            500..=999 => MemoryTier::Heavy,
+            _ => MemoryTier::HighRam,
+        }
+    }
+
+    /// Returns `true` when active memory stays strictly below the `500 MB` target.
+    #[must_use]
+    pub const fn meets_ram_target(&self) -> bool {
+        self.active_ram_mb < 500
+    }
+
+    /// Returns `true` when typical hotkey-release/completion latency stays below `400 ms`.
+    #[must_use]
+    pub const fn meets_latency_target(&self) -> bool {
+        self.typical_latency_ms < 400
+    }
 }
 
 const ZH_EN_LANGS: &[&str] = &["zh", "en"];
@@ -130,9 +197,15 @@ const BUILTIN_MODELS: &[ModelDescriptor] = &[
         param_count_millions: 0,
         download_size_mb: 0,
         active_ram_mb: 0,
-        typical_latency_ms: 85,
+        typical_latency_ms: 128,
         license: "Apple OS",
         sha256: None,
+        metrics: Some(ModelMetrics {
+            quality_score: 5,
+            speed_score: 4,
+            quality_label: "2.1% WER",
+            source: MetricSource::Reference,
+        }),
     },
     ModelDescriptor {
         id: "parakeet-redux-coreml",
@@ -149,6 +222,12 @@ const BUILTIN_MODELS: &[ModelDescriptor] = &[
         typical_latency_ms: 95,
         license: "CC-BY-4.0",
         sha256: None,
+        metrics: Some(ModelMetrics {
+            quality_score: 4,
+            speed_score: 4,
+            quality_label: "6.6% WER",
+            source: MetricSource::Reference,
+        }),
     },
     ModelDescriptor {
         id: "moonshine-streaming-tiny-en",
@@ -158,11 +237,17 @@ const BUILTIN_MODELS: &[ModelDescriptor] = &[
         language_capability: LanguageCapability::EnglishOnly,
         supports_streaming: true,
         param_count_millions: 34,
-        download_size_mb: 34,
+        download_size_mb: 48,
         active_ram_mb: 130,
         typical_latency_ms: 65,
         license: "MIT",
         sha256: None,
+        metrics: Some(ModelMetrics {
+            quality_score: 3,
+            speed_score: 5,
+            quality_label: "4.5% WER",
+            source: MetricSource::Reference,
+        }),
     },
     ModelDescriptor {
         id: "moonshine-streaming-small-en",
@@ -173,10 +258,17 @@ const BUILTIN_MODELS: &[ModelDescriptor] = &[
         supports_streaming: true,
         param_count_millions: 123,
         download_size_mb: 170,
-        active_ram_mb: 380,
-        typical_latency_ms: 105,
+        // Measured Apple M4 Pro phys_footprint (Peak RSS: 453 MB).
+        active_ram_mb: 304,
+        typical_latency_ms: 58,
         license: "MIT",
         sha256: None,
+        metrics: Some(ModelMetrics {
+            quality_score: 5,
+            speed_score: 5,
+            quality_label: "12.5% WER",
+            source: MetricSource::Measured,
+        }),
     },
     ModelDescriptor {
         id: "moonshine-v2-en-onnx",
@@ -191,6 +283,12 @@ const BUILTIN_MODELS: &[ModelDescriptor] = &[
         typical_latency_ms: 115,
         license: "MIT",
         sha256: None,
+        metrics: Some(ModelMetrics {
+            quality_score: 5,
+            speed_score: 4,
+            quality_label: "2.1% WER",
+            source: MetricSource::Reference,
+        }),
     },
     ModelDescriptor {
         id: "sherpa-zipformer-bilingual-zh-en",
@@ -202,11 +300,19 @@ const BUILTIN_MODELS: &[ModelDescriptor] = &[
         },
         supports_streaming: true,
         param_count_millions: 65,
-        download_size_mb: 95,
-        active_ram_mb: 240,
-        typical_latency_ms: 110,
+        // Verified upstream INT8 ONNX bundle (189.3 MiB / 198.5 MB).
+        download_size_mb: 199,
+        // Measured Apple M4 Pro phys_footprint (Peak RSS: 508 MB incl. mmap).
+        active_ram_mb: 43,
+        typical_latency_ms: 19,
         license: "Apache-2.0",
         sha256: None,
+        metrics: Some(ModelMetrics {
+            quality_score: 3,
+            speed_score: 5,
+            quality_label: "27.7% WER",
+            source: MetricSource::Measured,
+        }),
     },
     ModelDescriptor {
         id: "parakeet-realtime-eou-120m",
@@ -216,11 +322,17 @@ const BUILTIN_MODELS: &[ModelDescriptor] = &[
         language_capability: LanguageCapability::EnglishOnly,
         supports_streaming: true,
         param_count_millions: 120,
-        download_size_mb: 135,
+        download_size_mb: 137,
         active_ram_mb: 340,
         typical_latency_ms: 90,
         license: "NVIDIA Open Model",
         sha256: None,
+        metrics: Some(ModelMetrics {
+            quality_score: 4,
+            speed_score: 4,
+            quality_label: "9.3% WER",
+            source: MetricSource::Reference,
+        }),
     },
     ModelDescriptor {
         id: "voxnexus-asr-en-24m",
@@ -235,6 +347,12 @@ const BUILTIN_MODELS: &[ModelDescriptor] = &[
         typical_latency_ms: 75,
         license: "VoxNexus Community 1.0",
         sha256: None,
+        metrics: Some(ModelMetrics {
+            quality_score: 3,
+            speed_score: 5,
+            quality_label: "9.0% WER",
+            source: MetricSource::Reference,
+        }),
     },
     ModelDescriptor {
         id: "whisper-tiny-multilingual",
@@ -251,6 +369,12 @@ const BUILTIN_MODELS: &[ModelDescriptor] = &[
         typical_latency_ms: 180,
         license: "MIT",
         sha256: None,
+        metrics: Some(ModelMetrics {
+            quality_score: 2,
+            speed_score: 3,
+            quality_label: "7.5% WER",
+            source: MetricSource::Reference,
+        }),
     },
     // --- High-RAM / Optional ASR ---
     ModelDescriptor {
@@ -268,6 +392,7 @@ const BUILTIN_MODELS: &[ModelDescriptor] = &[
         typical_latency_ms: 140,
         license: "Apache-2.0",
         sha256: None,
+        metrics: None,
     },
     ModelDescriptor {
         id: "moondream-photon-sidecar",
@@ -282,23 +407,31 @@ const BUILTIN_MODELS: &[ModelDescriptor] = &[
         typical_latency_ms: 160,
         license: "Apache-2.0",
         sha256: None,
+        metrics: None,
     },
     // --- Local Cleanup LLMs (Specialized Dictation Cleaners + General Sub-1B) ---
     ModelDescriptor {
         id: "openvoice-cleanup-0.6b",
-        display_name: "OpenVoice Cleanup (Qwen3 0.6B Q4)",
+        display_name: "OpenVoice Cleanup (Qwen3 0.6B Q8)",
         kind: ModelKind::CleanupLlm,
         runtime: ModelRuntime::LlamaCpp,
-        language_capability: LanguageCapability::CodeSwitching {
-            languages: MULTILINGUAL_CORE_LANGS,
-        },
+        // Upstream model card and local eval confirm English-only (translates Chinese to English).
+        language_capability: LanguageCapability::EnglishOnly,
         supports_streaming: false,
         param_count_millions: 600,
-        download_size_mb: 450,
-        active_ram_mb: 480,
-        typical_latency_ms: 150,
+        // Verified upstream GGUF (`qwen3-0.6b-cleanup-q8_0.gguf`: 609.8 MiB / 639.5 MB).
+        download_size_mb: 639,
+        // Measured Apple M4 Pro Metal phys_footprint (Peak RSS: 924 MB incl. mmap).
+        active_ram_mb: 358,
+        typical_latency_ms: 81,
         license: "Apache-2.0",
         sha256: None,
+        metrics: Some(ModelMetrics {
+            quality_score: 4,
+            speed_score: 4,
+            quality_label: "81% EN ZER",
+            source: MetricSource::Measured,
+        }),
     },
     ModelDescriptor {
         id: "s1-mini-q4",
@@ -308,11 +441,19 @@ const BUILTIN_MODELS: &[ModelDescriptor] = &[
         language_capability: LanguageCapability::EnglishOnly,
         supports_streaming: false,
         param_count_millions: 600,
-        download_size_mb: 462,
-        active_ram_mb: 480,
-        typical_latency_ms: 145,
+        // Verified upstream GGUF (`s1-mini-q4_k_m.gguf`: 461.8 MiB / 484.2 MB).
+        download_size_mb: 484,
+        // Measured Apple M4 Pro Metal phys_footprint (Peak RSS: 777 MB incl. mmap).
+        active_ram_mb: 356,
+        typical_latency_ms: 68,
         license: "Apache-2.0 (S1-mini)",
         sha256: None,
+        metrics: Some(ModelMetrics {
+            quality_score: 5,
+            speed_score: 5,
+            quality_label: "75% EN ZER",
+            source: MetricSource::Measured,
+        }),
     },
     ModelDescriptor {
         id: "qwen3-0.6b-q4",
@@ -324,11 +465,19 @@ const BUILTIN_MODELS: &[ModelDescriptor] = &[
         },
         supports_streaming: false,
         param_count_millions: 600,
-        download_size_mb: 450,
-        active_ram_mb: 450,
-        typical_latency_ms: 175,
+        // Verified `unsloth/Qwen3-0.6B-GGUF` Q4_K_M (378.3 MiB / 396.7 MB).
+        download_size_mb: 397,
+        // Measured Apple M4 Pro Metal phys_footprint (Peak RSS: 693 MB incl. mmap).
+        active_ram_mb: 355,
+        typical_latency_ms: 63,
         license: "Apache-2.0",
         sha256: None,
+        metrics: Some(ModelMetrics {
+            quality_score: 2,
+            speed_score: 5,
+            quality_label: "45% ZER",
+            source: MetricSource::Measured,
+        }),
     },
     ModelDescriptor {
         id: "lfm2-700m-q4",
@@ -340,11 +489,19 @@ const BUILTIN_MODELS: &[ModelDescriptor] = &[
         },
         supports_streaming: false,
         param_count_millions: 700,
-        download_size_mb: 470,
-        active_ram_mb: 470,
-        typical_latency_ms: 142,
+        // Verified `LiquidAI/LFM2-700M-GGUF` Q4_K_M (446.9 MiB / 468.6 MB).
+        download_size_mb: 469,
+        // Measured Apple M4 Pro Metal phys_footprint (Peak RSS: 614 MB incl. mmap).
+        active_ram_mb: 204,
+        typical_latency_ms: 100,
         license: "LFM Open License",
         sha256: None,
+        metrics: Some(ModelMetrics {
+            quality_score: 1,
+            speed_score: 4,
+            quality_label: "5% ZER",
+            source: MetricSource::Measured,
+        }),
     },
     ModelDescriptor {
         id: "qwen35-0.8b-q4",
@@ -361,6 +518,7 @@ const BUILTIN_MODELS: &[ModelDescriptor] = &[
         typical_latency_ms: 185,
         license: "Apache-2.0",
         sha256: None,
+        metrics: None,
     },
     ModelDescriptor {
         id: "gemma4-e2b-q4",
@@ -377,6 +535,7 @@ const BUILTIN_MODELS: &[ModelDescriptor] = &[
         typical_latency_ms: 210,
         license: "Gemma Terms",
         sha256: None,
+        metrics: None,
     },
     ModelDescriptor {
         id: "apple-foundation-3b",
@@ -393,6 +552,7 @@ const BUILTIN_MODELS: &[ModelDescriptor] = &[
         typical_latency_ms: 220,
         license: "Apple OS",
         sha256: None,
+        metrics: None,
     },
     ModelDescriptor {
         id: "rules-only",
@@ -404,9 +564,15 @@ const BUILTIN_MODELS: &[ModelDescriptor] = &[
         param_count_millions: 0,
         download_size_mb: 0,
         active_ram_mb: 0,
-        typical_latency_ms: 2,
+        typical_latency_ms: 1,
         license: "Apache-2.0",
         sha256: None,
+        metrics: Some(ModelMetrics {
+            quality_score: 2,
+            speed_score: 5,
+            quality_label: "65% ZER",
+            source: MetricSource::Baseline,
+        }),
     },
 ];
 
@@ -869,5 +1035,36 @@ mod tests {
         let lfm700 = find_model("lfm2-700m-q4").expect("lfm2-700m exists");
         assert!(qwen06.active_ram_mb < 500);
         assert!(lfm700.active_ram_mb < 500);
+    }
+
+    #[test]
+    fn catalog_metrics_stay_within_bounds_and_classify_memory_tiers() {
+        for model in builtin_models() {
+            if let Some(metrics) = model.metrics {
+                assert!((1..=5).contains(&metrics.quality_score));
+                assert!((1..=5).contains(&metrics.speed_score));
+                assert!(!metrics.quality_label.is_empty());
+            }
+            assert_eq!(model.meets_ram_target(), model.active_ram_mb < 500);
+            assert_eq!(model.meets_latency_target(), model.typical_latency_ms < 400);
+        }
+
+        let s1 = find_model("s1-mini-q4").expect("s1-mini exists");
+        assert_eq!(s1.memory_tier(), MemoryTier::Target);
+        assert_eq!(s1.language_capability, LanguageCapability::EnglishOnly);
+
+        let openvoice = find_model("openvoice-cleanup-0.6b").expect("openvoice exists");
+        assert_eq!(openvoice.download_size_mb, 639);
+        assert_eq!(
+            openvoice.language_capability,
+            LanguageCapability::EnglishOnly
+        );
+
+        let lfm = find_model("lfm2-700m-q4").expect("lfm2 exists");
+        assert_eq!(lfm.memory_tier(), MemoryTier::Light);
+
+        let qwen_asr = find_model("qwen3-asr-streaming").expect("qwen3-asr exists");
+        assert_eq!(qwen_asr.memory_tier(), MemoryTier::HighRam);
+        assert!(!qwen_asr.meets_ram_target());
     }
 }

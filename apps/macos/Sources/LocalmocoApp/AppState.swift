@@ -60,19 +60,50 @@ enum ModelCompatibility: Equatable, Sendable {
     case incompatible(String)
 }
 
+/// Provenance of a model's benchmark metrics (mirrors `MetricSource` in `crates/localmoco-core/src/models.rs`).
+enum ModelMetricSource: String, Sendable {
+    case measured = "Measured"
+    case reference = "Ref"
+    case baseline = "Baseline"
+}
+
+/// Concise quality & speed metrics for at-a-glance model selection (mirrors `ModelMetrics`).
+struct ModelMetrics: Sendable {
+    let qualityScore: Int
+    let speedScore: Int
+    let qualityLabel: String
+    let source: ModelMetricSource
+}
+
 struct ModelOption: Identifiable, Sendable {
     let id: String
     let name: String
     let languageTag: ModelLanguageTag
     let paramLabel: String
     let sizeLabel: String
+    let ramMB: Int
     let ramLabel: String
     let runtimeLabel: String
     let latencyLabel: String
     let licenseLabel: String
+    let metrics: ModelMetrics?
 
     var summaryLine: String {
-        "\(paramLabel) · \(sizeLabel) · \(ramLabel) · \(runtimeLabel) · \(latencyLabel) · \(licenseLabel)"
+        "\(paramLabel) · \(sizeLabel) dl · \(runtimeLabel) · \(licenseLabel)"
+    }
+
+    var ramScore: Int {
+        switch ramMB {
+        case 0: 5
+        case 1 ..< 250: 4
+        case 250 ..< 500: 3
+        case 500 ..< 1000: 2
+        default: 1
+        }
+    }
+
+    var meetsRamTarget: Bool {
+        ramMB < 500
     }
 
     /// Delegates language compatibility evaluation directly to `crates/localmoco-core` via `localmoco-ffi`.
@@ -133,7 +164,7 @@ final class LocalmocoAppState {
 
     // Models (mirrors `BUILTIN_MODELS` in `crates/localmoco-core/src/models.rs`)
     var selectedAsrModelID: String = "apple-speech-analyzer"
-    var selectedCleanupModelID: String = "openvoice-cleanup-0.6b"
+    var selectedCleanupModelID: String = "s1-mini-q4"
     var keepCleanupWarm: Bool = true
 
     let asrModels: [ModelOption] = [
@@ -143,10 +174,12 @@ final class LocalmocoAppState {
             languageTag: .englishOnly,
             paramLabel: "OS",
             sizeLabel: "0 MB",
-            ramLabel: "~0 MB app RAM",
+            ramMB: 0,
+            ramLabel: "OS RAM",
             runtimeLabel: "Apple Silicon",
-            latencyLabel: "~85 ms tail",
-            licenseLabel: "Apple OS"
+            latencyLabel: "~128 ms",
+            licenseLabel: "Apple OS",
+            metrics: ModelMetrics(qualityScore: 5, speedScore: 4, qualityLabel: "2.1% WER", source: .reference)
         ),
         ModelOption(
             id: "parakeet-redux-coreml",
@@ -154,21 +187,25 @@ final class LocalmocoAppState {
             languageTag: .euMultilingual,
             paramLabel: "600M",
             sizeLabel: "178 MB",
-            ramLabel: "~240 MB ANE",
+            ramMB: 240,
+            ramLabel: "240 MB",
             runtimeLabel: "CoreML / ANE",
-            latencyLabel: "~95 ms tail",
-            licenseLabel: "CC-BY-4.0"
+            latencyLabel: "~95 ms",
+            licenseLabel: "CC-BY-4.0",
+            metrics: ModelMetrics(qualityScore: 4, speedScore: 4, qualityLabel: "6.6% WER", source: .reference)
         ),
         ModelOption(
             id: "moonshine-streaming-tiny-en",
             name: "Moonshine Streaming Tiny",
             languageTag: .englishOnly,
             paramLabel: "34M",
-            sizeLabel: "34 MB",
-            ramLabel: "~130 MB RAM",
+            sizeLabel: "48 MB",
+            ramMB: 130,
+            ramLabel: "130 MB",
             runtimeLabel: "ONNX INT8",
-            latencyLabel: "~65 ms tail",
-            licenseLabel: "MIT"
+            latencyLabel: "~65 ms",
+            licenseLabel: "MIT",
+            metrics: ModelMetrics(qualityScore: 3, speedScore: 5, qualityLabel: "4.5% WER", source: .reference)
         ),
         ModelOption(
             id: "moonshine-streaming-small-en",
@@ -176,10 +213,12 @@ final class LocalmocoAppState {
             languageTag: .englishOnly,
             paramLabel: "123M",
             sizeLabel: "170 MB",
-            ramLabel: "~380 MB RAM",
+            ramMB: 304,
+            ramLabel: "304 MB",
             runtimeLabel: "ONNX INT8",
-            latencyLabel: "~105 ms tail",
-            licenseLabel: "MIT"
+            latencyLabel: "58 ms",
+            licenseLabel: "MIT",
+            metrics: ModelMetrics(qualityScore: 5, speedScore: 5, qualityLabel: "12.5% WER", source: .measured)
         ),
         ModelOption(
             id: "moonshine-v2-en-onnx",
@@ -187,32 +226,38 @@ final class LocalmocoAppState {
             languageTag: .englishOnly,
             paramLabel: "245M",
             sizeLabel: "245 MB",
-            ramLabel: "~480 MB RAM",
+            ramMB: 480,
+            ramLabel: "480 MB",
             runtimeLabel: "ONNX INT8",
-            latencyLabel: "~115 ms tail",
-            licenseLabel: "MIT"
+            latencyLabel: "~115 ms",
+            licenseLabel: "MIT",
+            metrics: ModelMetrics(qualityScore: 5, speedScore: 4, qualityLabel: "2.1% WER", source: .reference)
         ),
         ModelOption(
             id: "sherpa-zipformer-bilingual-zh-en",
             name: "Zipformer Bilingual (EN + 中文)",
             languageTag: .codeSwitching,
             paramLabel: "65M",
-            sizeLabel: "95 MB",
-            ramLabel: "~240 MB RAM",
+            sizeLabel: "199 MB",
+            ramMB: 43,
+            ramLabel: "43 MB",
             runtimeLabel: "ONNX INT8",
-            latencyLabel: "~110 ms tail",
-            licenseLabel: "Apache-2.0"
+            latencyLabel: "19 ms",
+            licenseLabel: "Apache-2.0",
+            metrics: ModelMetrics(qualityScore: 3, speedScore: 5, qualityLabel: "27.7% WER", source: .measured)
         ),
         ModelOption(
             id: "parakeet-realtime-eou-120m",
             name: "Parakeet Realtime EOU",
             languageTag: .englishOnly,
             paramLabel: "120M",
-            sizeLabel: "135 MB",
-            ramLabel: "~340 MB RAM",
+            sizeLabel: "137 MB",
+            ramMB: 340,
+            ramLabel: "340 MB",
             runtimeLabel: "ONNX INT8",
-            latencyLabel: "~90 ms tail",
-            licenseLabel: "NVIDIA Open"
+            latencyLabel: "~90 ms",
+            licenseLabel: "NVIDIA Open",
+            metrics: ModelMetrics(qualityScore: 4, speedScore: 4, qualityLabel: "9.3% WER", source: .reference)
         ),
         ModelOption(
             id: "voxnexus-asr-en-24m",
@@ -220,10 +265,12 @@ final class LocalmocoAppState {
             languageTag: .englishOnly,
             paramLabel: "24M",
             sizeLabel: "27 MB",
-            ramLabel: "~100 MB RAM",
+            ramMB: 100,
+            ramLabel: "100 MB",
             runtimeLabel: "ONNX INT8",
-            latencyLabel: "~75 ms tail",
-            licenseLabel: "VoxNexus Community"
+            latencyLabel: "~75 ms",
+            licenseLabel: "VoxNexus Community",
+            metrics: ModelMetrics(qualityScore: 3, speedScore: 5, qualityLabel: "9.0% WER", source: .reference)
         ),
         ModelOption(
             id: "qwen3-asr-streaming",
@@ -231,57 +278,67 @@ final class LocalmocoAppState {
             languageTag: .codeSwitching,
             paramLabel: "600M",
             sizeLabel: "410 MB",
-            ramLabel: "~1.9 GB RAM",
+            ramMB: 1900,
+            ramLabel: "1.9 GB",
             runtimeLabel: "ONNX INT8",
-            latencyLabel: "~140 ms tail",
-            licenseLabel: "Apache-2.0"
+            latencyLabel: "~140 ms",
+            licenseLabel: "Apache-2.0",
+            metrics: nil
         ),
     ]
 
     let cleanupModels: [ModelOption] = [
         ModelOption(
-            id: "openvoice-cleanup-0.6b",
-            name: "OpenVoice Cleanup (Qwen3 0.6B)",
-            languageTag: .codeSwitching,
-            paramLabel: "600M",
-            sizeLabel: "450 MB",
-            ramLabel: "~480 MB RAM",
-            runtimeLabel: "Dictation LLM",
-            latencyLabel: "~150 ms",
-            licenseLabel: "Apache-2.0"
-        ),
-        ModelOption(
             id: "s1-mini-q4",
             name: "S1-mini by Superwhisper",
             languageTag: .englishOnly,
             paramLabel: "600M",
-            sizeLabel: "462 MB",
-            ramLabel: "~480 MB RAM",
+            sizeLabel: "484 MB",
+            ramMB: 356,
+            ramLabel: "356 MB",
             runtimeLabel: "Dictation LLM",
-            latencyLabel: "~145 ms",
-            licenseLabel: "S1-mini / Apache-2.0"
+            latencyLabel: "68 ms",
+            licenseLabel: "S1-mini / Apache-2.0",
+            metrics: ModelMetrics(qualityScore: 5, speedScore: 5, qualityLabel: "75% EN ZER", source: .measured)
+        ),
+        ModelOption(
+            id: "openvoice-cleanup-0.6b",
+            name: "OpenVoice Cleanup (Qwen3 0.6B Q8)",
+            languageTag: .englishOnly,
+            paramLabel: "600M",
+            sizeLabel: "639 MB",
+            ramMB: 358,
+            ramLabel: "358 MB",
+            runtimeLabel: "Dictation LLM",
+            latencyLabel: "81 ms",
+            licenseLabel: "Apache-2.0",
+            metrics: ModelMetrics(qualityScore: 4, speedScore: 4, qualityLabel: "81% EN ZER", source: .measured)
         ),
         ModelOption(
             id: "qwen3-0.6b-q4",
             name: "Qwen 3 0.6B (Q4)",
             languageTag: .codeSwitching,
             paramLabel: "600M",
-            sizeLabel: "450 MB",
-            ramLabel: "~450 MB RAM",
+            sizeLabel: "397 MB",
+            ramMB: 355,
+            ramLabel: "355 MB",
             runtimeLabel: "Local LLM",
-            latencyLabel: "~175 ms",
-            licenseLabel: "Apache-2.0"
+            latencyLabel: "63 ms",
+            licenseLabel: "Apache-2.0",
+            metrics: ModelMetrics(qualityScore: 2, speedScore: 5, qualityLabel: "45% ZER", source: .measured)
         ),
         ModelOption(
             id: "lfm2-700m-q4",
             name: "Liquid LFM2 700M (Q4)",
             languageTag: .multilingual,
             paramLabel: "700M",
-            sizeLabel: "470 MB",
-            ramLabel: "~470 MB RAM",
+            sizeLabel: "469 MB",
+            ramMB: 204,
+            ramLabel: "204 MB",
             runtimeLabel: "Local LLM",
-            latencyLabel: "~142 ms",
-            licenseLabel: "LFM Open"
+            latencyLabel: "100 ms",
+            licenseLabel: "LFM Open",
+            metrics: ModelMetrics(qualityScore: 1, speedScore: 4, qualityLabel: "5% ZER", source: .measured)
         ),
         ModelOption(
             id: "qwen35-0.8b-q4",
@@ -289,10 +346,12 @@ final class LocalmocoAppState {
             languageTag: .codeSwitching,
             paramLabel: "800M",
             sizeLabel: "580 MB",
-            ramLabel: "~640 MB RAM",
+            ramMB: 640,
+            ramLabel: "640 MB",
             runtimeLabel: "Local LLM",
             latencyLabel: "~185 ms",
-            licenseLabel: "Apache-2.0"
+            licenseLabel: "Apache-2.0",
+            metrics: nil
         ),
         ModelOption(
             id: "gemma4-e2b-q4",
@@ -300,10 +359,12 @@ final class LocalmocoAppState {
             languageTag: .multilingual,
             paramLabel: "2B",
             sizeLabel: "1.3 GB",
-            ramLabel: "~1.45 GB RAM",
+            ramMB: 1450,
+            ramLabel: "1.45 GB",
             runtimeLabel: "Local LLM",
             latencyLabel: "~210 ms",
-            licenseLabel: "Gemma Terms"
+            licenseLabel: "Gemma Terms",
+            metrics: nil
         ),
         ModelOption(
             id: "rules-only",
@@ -311,10 +372,12 @@ final class LocalmocoAppState {
             languageTag: .languageAgnostic,
             paramLabel: "0M",
             sizeLabel: "0 MB",
-            ramLabel: "0 MB RAM",
+            ramMB: 0,
+            ramLabel: "0 MB",
             runtimeLabel: "Deterministic",
-            latencyLabel: "<5 ms",
-            licenseLabel: "Apache-2.0"
+            latencyLabel: "<1 ms",
+            licenseLabel: "Apache-2.0",
+            metrics: ModelMetrics(qualityScore: 2, speedScore: 5, qualityLabel: "65% ZER", source: .baseline)
         ),
     ]
 

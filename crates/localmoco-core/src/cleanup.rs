@@ -205,6 +205,23 @@ fn extract_clean_span<'a>(
     Some((first_lead, last_trail, cores))
 }
 
+fn format_with_affixes(lead: &str, replacement: &str, trail: &str) -> String {
+    let effective_lead = if !lead.is_empty() && replacement.starts_with(lead) {
+        ""
+    } else {
+        lead
+    };
+    let mut effective_trail = trail;
+    if let (Some(rep_last), Some(trail_first)) =
+        (replacement.chars().last(), effective_trail.chars().next())
+        && !rep_last.is_alphanumeric()
+        && rep_last == trail_first
+    {
+        effective_trail = &effective_trail[trail_first.len_utf8()..];
+    }
+    format!("{effective_lead}{replacement}{effective_trail}")
+}
+
 fn apply_vocabulary_hints(tokens: &[&str], hints: &[String]) -> Vec<String> {
     let prepared = prepare_hints(hints);
     if prepared.is_empty() {
@@ -239,7 +256,7 @@ fn apply_vocabulary_hints(tokens: &[&str], hints: &[String]) -> Vec<String> {
                         .zip(cores.iter())
                         .all(|(hw, core)| hw == &core.to_lowercase())
             }) {
-                out.push(format!("{first_lead}{}{last_trail}", hint.display));
+                out.push(format_with_affixes(first_lead, hint.display, last_trail));
                 i += span;
                 matched_span = true;
                 break;
@@ -256,7 +273,7 @@ fn apply_vocabulary_hints(tokens: &[&str], hints: &[String]) -> Vec<String> {
                         .iter()
                         .find(|h| h.has_internal_boundary && h.alnum_lower == combined)
                 {
-                    out.push(format!("{first_lead}{}{last_trail}", hint.display));
+                    out.push(format_with_affixes(first_lead, hint.display, last_trail));
                     i += span;
                     matched_span = true;
                     break;
@@ -282,7 +299,7 @@ fn apply_vocabulary_hints(tokens: &[&str], hints: &[String]) -> Vec<String> {
                             && !core_alnum.is_empty()
                             && h.alnum_lower == core_alnum))
             }) {
-                out.push(format!("{lead}{}{trail}", hint.display));
+                out.push(format_with_affixes(lead, hint.display, trail));
                 i += 1;
                 continue;
             }
@@ -491,6 +508,26 @@ mod tests {
         assert_eq!(
             RuleBasedCleanupEngine.clean(&req).expect("spaced phrase"),
             "talk to Acme Research about Google Cloud Platform API!"
+        );
+    }
+
+    #[test]
+    fn rule_engine_does_not_duplicate_trailing_punctuation_already_in_hint() {
+        let ctx = ActiveAppContext {
+            vocabulary_hints: vec!["A.I.".to_string()],
+            ..ActiveAppContext::default()
+        };
+        let lang = LanguagePreference::default();
+        let req = CleanupRequest {
+            raw_text: "local a.i. and a.i., fast",
+            confidence: 0.95,
+            context: &ctx,
+            language: &lang,
+            route: CleanupRoute::Local,
+        };
+        assert_eq!(
+            RuleBasedCleanupEngine.clean(&req).expect("no dup punct"),
+            "local A.I. and A.I., fast"
         );
     }
 }

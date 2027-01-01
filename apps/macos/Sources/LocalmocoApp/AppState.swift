@@ -253,7 +253,7 @@ final class LocalmocoAppState {
         ModelOption(
             id: "s1-mini-q4",
             name: "S1-mini by Superwhisper",
-            languageTag: .codeSwitching,
+            languageTag: .englishOnly,
             paramLabel: "600M",
             sizeLabel: "462 MB",
             ramLabel: "~480 MB RAM",

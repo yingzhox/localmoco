@@ -390,9 +390,11 @@ mod tests {
             runtime: ModelRuntime::OnnxOrt,
             language_capability: LanguageCapability::EnglishOnly,
             supports_streaming: true,
+            param_count_millions: 34,
             download_size_mb: 10,
             active_ram_mb: 16,
             typical_latency_ms: 50,
+            license: "MIT",
             sha256: Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"), // sha256("abc")
         };
 

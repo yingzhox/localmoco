@@ -14,6 +14,8 @@ pub enum ModelKind {
 /// Underlying inference runtime used to execute a model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModelRuntime {
+    /// macOS built-in on-device speech engine (`SpeechAnalyzer` on macOS 26+ / `SFSpeechRecognizer`).
+    AppleSpeech,
     /// Apple Silicon `CoreML` / Neural Engine via `FluidAudio`.
     FluidAudio,
     /// Cross-platform ONNX Runtime (`ort` / `transcribe-rs`).
@@ -96,11 +98,18 @@ pub struct ModelDescriptor {
     pub runtime: ModelRuntime,
     pub language_capability: LanguageCapability,
     pub supports_streaming: bool,
+    /// Approximate parameter count in millions (`0` for OS-managed or rule-based engines).
+    pub param_count_millions: u32,
     pub download_size_mb: u32,
     pub active_ram_mb: u32,
     pub typical_latency_ms: u32,
+    pub license: &'static str,
     pub sha256: Option<&'static str>,
 }
+
+const APPLE_SPEECH_LANGS: &[&str] = &["en", "zh", "ja", "ko", "es", "fr", "de", "it", "pt", "yue"];
+
+const ZH_EN_LANGS: &[&str] = &["zh", "en"];
 
 const PARAKEET_EU_LANGS: &[&str] = &[
     "en", "de", "es", "fr", "it", "pt", "nl", "pl", "sv", "da", "fi", "no", "cs", "ro", "hu", "el",
@@ -112,7 +121,23 @@ const MULTILINGUAL_CORE_LANGS: &[&str] = &[
 ];
 
 const BUILTIN_MODELS: &[ModelDescriptor] = &[
-    // --- Streaming & Local ASR ---
+    // --- Streaming & Local ASR (<500 MB Active RAM Tier) ---
+    ModelDescriptor {
+        id: "apple-speech-analyzer",
+        display_name: "Apple SpeechAnalyzer (macOS 26+)",
+        kind: ModelKind::Asr,
+        runtime: ModelRuntime::AppleSpeech,
+        language_capability: LanguageCapability::Multilingual {
+            languages: APPLE_SPEECH_LANGS,
+        },
+        supports_streaming: true,
+        param_count_millions: 0,
+        download_size_mb: 0,
+        active_ram_mb: 0,
+        typical_latency_ms: 85,
+        license: "Apple OS",
+        sha256: None,
+    },
     ModelDescriptor {
         id: "parakeet-redux-coreml",
         display_name: "Parakeet-Redux 0.6B (CoreML / ANE)",
@@ -122,35 +147,116 @@ const BUILTIN_MODELS: &[ModelDescriptor] = &[
             languages: PARAKEET_EU_LANGS,
         },
         supports_streaming: true,
+        param_count_millions: 600,
         download_size_mb: 178,
         active_ram_mb: 240,
         typical_latency_ms: 95,
+        license: "CC-BY-4.0",
         sha256: None,
     },
     ModelDescriptor {
-        id: "moonshine-v2-en-onnx",
-        display_name: "Moonshine v2 Medium (ONNX)",
+        id: "moonshine-streaming-tiny-en",
+        display_name: "Moonshine Streaming Tiny",
         kind: ModelKind::Asr,
         runtime: ModelRuntime::OnnxOrt,
         language_capability: LanguageCapability::EnglishOnly,
         supports_streaming: true,
-        download_size_mb: 245,
-        active_ram_mb: 310,
-        typical_latency_ms: 115,
+        param_count_millions: 34,
+        download_size_mb: 34,
+        active_ram_mb: 130,
+        typical_latency_ms: 65,
+        license: "MIT",
         sha256: None,
     },
     ModelDescriptor {
+        id: "moonshine-v2-en-onnx",
+        display_name: "Moonshine Streaming Small (Merged INT8)",
+        kind: ModelKind::Asr,
+        runtime: ModelRuntime::OnnxOrt,
+        language_capability: LanguageCapability::EnglishOnly,
+        supports_streaming: true,
+        param_count_millions: 123,
+        download_size_mb: 170,
+        active_ram_mb: 380,
+        typical_latency_ms: 105,
+        license: "MIT",
+        sha256: None,
+    },
+    ModelDescriptor {
+        id: "sherpa-zipformer-bilingual-zh-en",
+        display_name: "Zipformer Streaming Bilingual (EN + 中文)",
+        kind: ModelKind::Asr,
+        runtime: ModelRuntime::OnnxOrt,
+        language_capability: LanguageCapability::CodeSwitching {
+            languages: ZH_EN_LANGS,
+        },
+        supports_streaming: true,
+        param_count_millions: 65,
+        download_size_mb: 95,
+        active_ram_mb: 240,
+        typical_latency_ms: 110,
+        license: "Apache-2.0",
+        sha256: None,
+    },
+    ModelDescriptor {
+        id: "parakeet-realtime-eou-120m",
+        display_name: "Parakeet Realtime EOU 120M",
+        kind: ModelKind::Asr,
+        runtime: ModelRuntime::OnnxOrt,
+        language_capability: LanguageCapability::EnglishOnly,
+        supports_streaming: true,
+        param_count_millions: 120,
+        download_size_mb: 135,
+        active_ram_mb: 340,
+        typical_latency_ms: 90,
+        license: "NVIDIA Open Model",
+        sha256: None,
+    },
+    ModelDescriptor {
+        id: "voxnexus-asr-en-24m",
+        display_name: "VoxNexus-ASR 24M (Streaming)",
+        kind: ModelKind::Asr,
+        runtime: ModelRuntime::OnnxOrt,
+        language_capability: LanguageCapability::EnglishOnly,
+        supports_streaming: true,
+        param_count_millions: 24,
+        download_size_mb: 27,
+        active_ram_mb: 100,
+        typical_latency_ms: 75,
+        license: "VoxNexus Community 1.0",
+        sha256: None,
+    },
+    ModelDescriptor {
+        id: "whisper-tiny-multilingual",
+        display_name: "Whisper Tiny (99-Lang Offline)",
+        kind: ModelKind::Asr,
+        runtime: ModelRuntime::OnnxOrt,
+        language_capability: LanguageCapability::Multilingual {
+            languages: MULTILINGUAL_CORE_LANGS,
+        },
+        supports_streaming: false,
+        param_count_millions: 39,
+        download_size_mb: 45,
+        active_ram_mb: 150,
+        typical_latency_ms: 180,
+        license: "MIT",
+        sha256: None,
+    },
+    // --- High-RAM / Optional ASR ---
+    ModelDescriptor {
         id: "qwen3-asr-streaming",
-        display_name: "Qwen3-ASR Streaming",
+        display_name: "Qwen3-ASR 0.6B Streaming",
         kind: ModelKind::Asr,
         runtime: ModelRuntime::OnnxOrt,
         language_capability: LanguageCapability::CodeSwitching {
             languages: MULTILINGUAL_CORE_LANGS,
         },
         supports_streaming: true,
+        param_count_millions: 600,
         download_size_mb: 410,
-        active_ram_mb: 520,
+        active_ram_mb: 1900,
         typical_latency_ms: 140,
+        license: "Apache-2.0",
         sha256: None,
     },
     ModelDescriptor {
@@ -160,12 +266,46 @@ const BUILTIN_MODELS: &[ModelDescriptor] = &[
         runtime: ModelRuntime::LocalSidecar,
         language_capability: LanguageCapability::EnglishOnly,
         supports_streaming: false,
+        param_count_millions: 0,
         download_size_mb: 0,
         active_ram_mb: 0,
         typical_latency_ms: 160,
+        license: "Apache-2.0",
         sha256: None,
     },
     // --- Local Cleanup LLMs ---
+    ModelDescriptor {
+        id: "qwen3-0.6b-q4",
+        display_name: "Qwen 3 0.6B (Q4)",
+        kind: ModelKind::CleanupLlm,
+        runtime: ModelRuntime::LlamaCpp,
+        language_capability: LanguageCapability::CodeSwitching {
+            languages: MULTILINGUAL_CORE_LANGS,
+        },
+        supports_streaming: false,
+        param_count_millions: 600,
+        download_size_mb: 450,
+        active_ram_mb: 450,
+        typical_latency_ms: 175,
+        license: "Apache-2.0",
+        sha256: None,
+    },
+    ModelDescriptor {
+        id: "lfm2-700m-q4",
+        display_name: "Liquid LFM2 700M (Q4)",
+        kind: ModelKind::CleanupLlm,
+        runtime: ModelRuntime::LlamaCpp,
+        language_capability: LanguageCapability::Multilingual {
+            languages: MULTILINGUAL_CORE_LANGS,
+        },
+        supports_streaming: false,
+        param_count_millions: 700,
+        download_size_mb: 470,
+        active_ram_mb: 470,
+        typical_latency_ms: 142,
+        license: "LFM Open License",
+        sha256: None,
+    },
     ModelDescriptor {
         id: "qwen35-0.8b-q4",
         display_name: "Qwen 3.5 0.8B (Q4)",
@@ -175,9 +315,11 @@ const BUILTIN_MODELS: &[ModelDescriptor] = &[
             languages: MULTILINGUAL_CORE_LANGS,
         },
         supports_streaming: false,
+        param_count_millions: 800,
         download_size_mb: 580,
         active_ram_mb: 640,
-        typical_latency_ms: 145,
+        typical_latency_ms: 185,
+        license: "Apache-2.0",
         sha256: None,
     },
     ModelDescriptor {
@@ -189,9 +331,11 @@ const BUILTIN_MODELS: &[ModelDescriptor] = &[
             languages: MULTILINGUAL_CORE_LANGS,
         },
         supports_streaming: false,
+        param_count_millions: 2000,
         download_size_mb: 1300,
         active_ram_mb: 1450,
         typical_latency_ms: 210,
+        license: "Gemma Terms",
         sha256: None,
     },
     ModelDescriptor {
@@ -203,9 +347,11 @@ const BUILTIN_MODELS: &[ModelDescriptor] = &[
             languages: MULTILINGUAL_CORE_LANGS,
         },
         supports_streaming: false,
+        param_count_millions: 0,
         download_size_mb: 0,
         active_ram_mb: 0,
         typical_latency_ms: 220,
+        license: "Apple OS",
         sha256: None,
     },
     ModelDescriptor {
@@ -215,9 +361,11 @@ const BUILTIN_MODELS: &[ModelDescriptor] = &[
         runtime: ModelRuntime::DeterministicRules,
         language_capability: LanguageCapability::LanguageAgnostic,
         supports_streaming: false,
+        param_count_millions: 0,
         download_size_mb: 0,
         active_ram_mb: 0,
         typical_latency_ms: 2,
+        license: "Apache-2.0",
         sha256: None,
     },
 ];
@@ -635,5 +783,39 @@ mod tests {
             hasher.finalize_hex(),
             "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
         );
+    }
+
+    #[test]
+    fn sub_500mb_ram_catalog_covers_streaming_en_and_zh_en_codeswitch() {
+        let zipformer = find_model("sherpa-zipformer-bilingual-zh-en").expect("zipformer exists");
+        assert!(zipformer.active_ram_mb < 500);
+        assert!(zipformer.supports_streaming);
+        assert_eq!(zipformer.license, "Apache-2.0");
+        assert_eq!(
+            check_language_compatibility(
+                zipformer,
+                &LanguagePreference::CodeSwitch {
+                    primary: "zh".into(),
+                    secondary: vec!["en".into()],
+                }
+            ),
+            CompatibilityStatus::Compatible
+        );
+
+        let moonshine_tiny =
+            find_model("moonshine-streaming-tiny-en").expect("moonshine tiny exists");
+        assert!(moonshine_tiny.active_ram_mb < 200);
+        assert_eq!(moonshine_tiny.param_count_millions, 34);
+        assert_eq!(moonshine_tiny.license, "MIT");
+
+        let apple = find_model("apple-speech-analyzer").expect("apple speech analyzer exists");
+        assert_eq!(apple.download_size_mb, 0);
+        assert!(apple.language_capability.supports_language("zh"));
+        assert!(apple.language_capability.supports_language("ja"));
+
+        let qwen06 = find_model("qwen3-0.6b-q4").expect("qwen3-0.6b exists");
+        let lfm700 = find_model("lfm2-700m-q4").expect("lfm2-700m exists");
+        assert!(qwen06.active_ram_mb < 500);
+        assert!(lfm700.active_ram_mb < 500);
     }
 }

@@ -1,47 +1,63 @@
-# Localmoco
+<p align="center">
+  <img src="docs/design/brand/Localmoco.png" width="96" alt="">
+</p>
 
-Fast, private, native desktop voice dictation powered by small local speech and cleanup models.
+<h1 align="center">Localmoco</h1>
 
-- **Native UX, tiny footprint:** Shared Rust core bridged to thin native shells (SwiftUI + AppKit on macOS; WinUI 3 on Windows). No Electron, no embedded WebView.
-- **Local-first streaming:** Designed for sub-400ms hotkey-release turnaround using modern small open ASR models (Parakeet TDT v3 / `parakeet-redux`, Moonshine v2, Qwen3-ASR) paired with a lightweight local cleanup model and strictly local window/IDE context.
-- **Optional hybrid boost:** Clean engine traits allow opt-in, confidence-gated cloud refinement later without sending audio from private apps.
+<p align="center">
+  <strong>On-device voice dictation for the desktop</strong> · Developer preview
+</p>
 
-## Repository Layout
+<p align="center">
+  <a href="https://github.com/yingzhox/localmoco/actions/workflows/ci.yml"><img src="https://github.com/yingzhox/localmoco/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI on main"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-53657d" alt="Apache License 2.0"></a>
+</p>
 
-```text
-localmoco/
-├── crates/
-│   ├── localmoco-core/   # Shared Rust engine: session state machine, audio types, ASR/cleanup traits, context
-│   ├── localmoco-ffi/    # Thin FFI boundary crate (UniFFI / C-ABI) for Swift & Windows shells
-│   └── localmoco-bench/  # Latency, WER, and Zero-Edit Rate (ZER) eval harness
-├── apps/
-│   ├── macos/            # Native SwiftUI + AppKit shell + XcodeGen project.yml
-│   └── windows/          # Planned native Windows shell (WinUI 3 / windows-rs)
-└── docs/
-    ├── architecture.md   # Pipeline design and <400ms perceived latency budget
-    └── toolchain.md      # Recommended 2027 build, signing, and inference toolchain
+![macOS overlay preview showing listening, a partial transcript in Cursor, and local refinement](docs/design/macos-overlay.jpg)
+
+Localmoco is built around push-to-talk dictation. Hold a key to speak, then release it to insert text without leaving your app.
+
+**Available today** — a macOS preview with simulated speech and a separate Rust engine you can test locally. Live dictation and text insertion are in development. A [Windows app](apps/windows/README.md) is planned.
+
+## Try it locally
+
+Run these commands from the repository root. Neither preview needs model downloads or an API key.
+
+### Preview the macOS app
+
+Run the debug build on macOS 14 or later with Swift 6.
+
+```sh
+swift run --package-path apps/macos Localmoco
 ```
 
-## Development
+Click the waveform in the menu bar and choose **Preview HUD State → Streaming + Context**. The overlay shows a sample sentence while your editor keeps focus. See the [macOS guide](apps/macos/README.md) for other preview states and settings.
 
-```bash
-# With mise + just:
-just check        # fmt-check + clippy -D warnings + test
-just bench        # run latency / WER / ZER eval harness
+### Run the Rust engine
 
-# Or directly with Cargo:
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
+With stable Rust on macOS, Linux, or Windows, run the tests and replay the English and Chinese-English examples.
+
+```sh
 cargo test --workspace
+cargo run --release -p localmoco-bench
 ```
 
-On macOS (Xcode 16+ / Swift 6+):
+The [replay harness](crates/localmoco-bench/src/main.rs) uses synthetic audio and fixed transcripts. Its timings exclude model inference and insertion into an app.
 
-```bash
-just macos-build    # swift build --package-path apps/macos
-just macos-project  # generate .xcodeproj from apps/macos/project.yml
-```
+Look for `ZER: PASS` when the cleaned text matches the reference. The `mail-self-correct` case currently shows `EDIT` because the cleanup rules remove “uh” but leave both “Tuesday” and the spoken correction to “Wednesday”.
+
+## How it works
+
+- **Native interface.** SwiftUI and AppKit keep the controls in the menu bar. A floating panel shows progress without taking keyboard focus.
+- **Shared engine.** The [Rust core](crates/localmoco-core/src) handles audio framing, voice activity detection, session state, and text cleanup. The [bindings crate](crates/localmoco-ffi) will connect it to the native apps.
+- **Privacy.** The [routing policy](crates/localmoco-core/src/context.rs) keeps processing local by default and blocks cloud refinement for protected apps. No cloud provider is connected.
+
+Read the [architecture](docs/architecture.md) for the streaming design and latency targets, or explore the [interactive design study](docs/design/README.md).
+
+## Contributing
+
+The [contributor guide](CONTRIBUTING.md) covers setup, checks, and how to submit a change. For bug reports, please use synthetic examples so private speech and window contents stay off GitHub.
 
 ## License
 
-Licensed under the Apache License, Version 2.0 — see [LICENSE](LICENSE). The **Localmoco** name and logo are excluded from the license grant (Section 6).
+[Apache License 2.0](LICENSE). Section 6 covers use of the Localmoco name and logo.

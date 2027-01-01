@@ -1,35 +1,33 @@
-# Localmoco Architecture
+# Localmoco architecture
 
-## Design Goals
+The [Rust core](../crates/localmoco-core/src) and [macOS preview](../apps/macos/README.md) run independently today. The [bindings crate](../crates/localmoco-ffi/src/lib.rs) exposes version and sample rate helpers in Rust. Native bindings, microphone capture, speech model inference, and insertion into other apps are planned.
 
-1. **Native feel, tiny packaging (<15 MB installer, <40 MB idle RAM):** No Chromium/Electron, no always-resident WebView.
-2. **Sub-400ms perceived latency (p50):** Stream ASR while the user holds the hotkey so only the final tail remains on release.
-3. **Close the local Zero-Edit Rate gap:** Combine fast local ASR with a tiny, hot-in-RAM cleanup model and strictly local active-app/IDE context.
-4. **Cross-platform core from day one:** Share ~70–80% of logic between macOS and Windows in `crates/localmoco-core`.
+## A dictation session
 
-## Pipeline & Latency Budget
+[`DictationSession`](../crates/localmoco-core/src/pipeline.rs) owns the transition from idle to recording to finalizing and back to idle. Native apps will supply OS events through the bindings and display the resulting state.
 
-```text
-[Global Hotkey Press]
-       │
-       ▼
-[Native Audio Capture (16kHz mono PCM)] ──► [VAD + Streaming ASR] (runs live while speaking)
-       │                                            │
-[Global Hotkey Release]                             ▼
-       │                                   [Tail Flush: <150ms]
-       │                                            │
-       ├──► [Local Context Snapshot] ───────────────┤
-       │    (active app, selected text,             ▼
-       │     IDE symbols — strictly local)  [Cleanup Engine: <200ms]
-       │                                    (local tiny LLM, or opt-in
-       │                                     confidence-gated cloud)
-       │                                            │
-       ▼                                            ▼
-[Floating HUD Feedback]                    [Native Text Injection: <30ms]
-                                           (AXUIElement / UIA + clipboard fallback)
-```
+1. **Start.** The shell identifies the focused app and supplies local context. The session resets the recognizer and snapshots the language preference.
+2. **Speak.** The [audio layer](../crates/localmoco-core/src/audio.rs) provides resampling, framing, and energy-based voice activity detection. The session accepts 16 kHz mono audio and can return partial transcripts for the overlay.
+3. **Release.** The session finalizes the transcript, selects a cleanup route, and returns the raw and cleaned text. The shell is responsible for inserting the final text at the caret.
 
-## Planned Engine Backends
+Canceling a recording resets the recognizer and returns the session to idle without producing text to insert.
 
-- **macOS (Apple Silicon):** FluidAudio (CoreML / Apple Neural Engine for Parakeet TDT v3 & `parakeet-redux`), `whisper.cpp` (Metal), optional `mlx-swift` / `llama.cpp` tiny cleanup LLM.
-- **Windows & CPU-everywhere:** `sherpa-onnx` / ONNX Runtime (DirectML / CPU) for Moonshine v2, Parakeet TDT / `parakeet-redux`, Qwen3-ASR; `llama.cpp` for local cleanup; optional Photon sidecar for NVIDIA workstations.
+The [engine traits](../crates/localmoco-core/src/engine.rs) let tests supply a recognizer and cleanup engine without installing models. [Rule-based cleanup](../crates/localmoco-core/src/cleanup.rs) removes standalone fillers and normalizes whitespace. For example, “uh hey can we push the standup to 10:30” becomes “hey can we push the standup to 10:30”.
+
+## Privacy boundary
+
+The [policy](../crates/localmoco-core/src/context.rs) defaults to local processing. A cloud route requires explicit opt-in, a confidence score below the configured threshold, and an app ID outside the blocklist. The default blocklist includes 1Password, Keychain Access, Terminal, and Ghostty. Selecting a route does not send data anywhere. There is no cloud provider in the repository.
+
+## Performance targets
+
+The goal is **under 400 ms at the median** from key release to inserted text. Streaming recognition during speech leaves only the last audio frames to process on release.
+
+| Work after release | Target |
+| --- | ---: |
+| Finish speech recognition | <150 ms |
+| Clean up the transcript | <200 ms |
+| Insert text | <30 ms |
+
+The [replay harness](../crates/localmoco-bench/src/main.rs) times `finish()` with a simulated recognizer and deterministic cleanup. Measuring the full budget requires a live model and a native insertion path.
+
+Other design goals include an installer under 15 MB without model weights and idle memory below 40 MB. See the [toolchain notes](toolchain.md) for runtime and distribution options.

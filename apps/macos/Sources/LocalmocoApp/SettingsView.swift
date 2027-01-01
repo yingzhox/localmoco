@@ -7,6 +7,7 @@ struct SettingsView: View {
     let permissions: PermissionsManager
     let onRetryHotkey: () -> Void
     @State private var newVocabTerm: String = ""
+    @State private var modelCacheStatuses: [String: LocalmocoCore.ModelCacheStatus] = [:]
 
     var body: some View {
         let palette = appState.finish.palette
@@ -301,6 +302,22 @@ struct SettingsView: View {
                 )
             }
         }
+        .task {
+            await refreshModelCacheStatuses()
+        }
+    }
+
+    private func refreshModelCacheStatuses() async {
+        let modelIDs = (appState.asrModels + appState.cleanupModels).map(\.id)
+        let cacheDir = LocalmocoCore.defaultModelCacheDirectory
+        let statuses = await Task.detached(priority: .utility) {
+            var map: [String: LocalmocoCore.ModelCacheStatus] = [:]
+            for id in modelIDs {
+                map[id] = LocalmocoCore.modelCacheStatus(modelID: id, cacheDir: cacheDir)
+            }
+            return map
+        }.value
+        modelCacheStatuses = statuses
     }
 
     private func modelList(
@@ -338,6 +355,14 @@ struct SettingsView: View {
                                         .padding(.horizontal, 6)
                                         .padding(.vertical, 2)
                                         .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                    if let cacheStatus = modelCacheStatuses[model.id] {
+                                        Text(cacheStatus.displayLabel)
+                                            .font(.system(size: 11))
+                                            .foregroundStyle(cacheStatusColor(for: cacheStatus, palette: palette))
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                    }
                                 }
                                 Text(model.summaryLine)
                                     .font(.system(size: 12))
@@ -685,6 +710,18 @@ struct SettingsView: View {
         case .compatible: palette.textSecondary
         case .limited: palette.statusWarning
         case .incompatible: palette.statusError
+        }
+    }
+
+    private func cacheStatusColor(
+        for status: LocalmocoCore.ModelCacheStatus,
+        palette: FinishPalette
+    ) -> Color {
+        switch status {
+        case .builtIn, .installed: palette.statusVerified
+        case .missing: palette.textMuted
+        case .corrupted: palette.statusError
+        case .unknown: palette.statusWarning
         }
     }
 

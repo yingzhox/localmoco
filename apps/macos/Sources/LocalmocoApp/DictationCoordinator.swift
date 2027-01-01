@@ -35,6 +35,9 @@ final class DictationCoordinator {
     private var activeSessionID: UInt64 = 0
     private var elapsedTimerTask: Task<Void, Never>?
     private var sessionTask: Task<Void, Never>?
+    private var idleUnloadTask: Task<Void, Never>?
+
+    private static let idleUnloadDelaySeconds: Int = 15 * 60
 
     init(
         appState: LocalmocoAppState,
@@ -87,7 +90,9 @@ final class DictationCoordinator {
     }
 
     func stopAll() {
-        cancelDictation()
+        idleUnloadTask?.cancel()
+        idleUnloadTask = nil
+        cancelDictation(rearmIdleUnload: false)
         hotkeyMonitor.stop()
         appState.isHotkeyActive = false
     }
@@ -111,6 +116,8 @@ final class DictationCoordinator {
     // MARK: - Live Push-to-Talk Lifecycle
 
     private func beginDictation() {
+        idleUnloadTask?.cancel()
+        idleUnloadTask = nil
         sessionTask?.cancel()
         sessionTask = nil
         speechEngine.cancel()
@@ -196,13 +203,16 @@ final class DictationCoordinator {
         guard !samples.isEmpty else {
             speechEngine.cancel()
             let coreSession = self.coreSession
+            var cleanupTask: Task<Void, Never>?
             if customBackend == nil && speechGen == nil {
-                sessionTask = Task {
+                cleanupTask = Task {
                     _ = await previousStartTask?.value
                     await coreSession.cancel()
                 }
+                sessionTask = cleanupTask
             }
             resetAndHideHUD()
+            scheduleIdleUnload(after: cleanupTask)
             return
         }
 
@@ -266,6 +276,7 @@ final class DictationCoordinator {
                 guard let self, !Task.isCancelled, self.activeSessionID == currentSessionID else { return }
                 guard let result else {
                     self.resetAndHideHUD()
+                    self.scheduleIdleUnload()
                     return
                 }
 
@@ -286,11 +297,28 @@ final class DictationCoordinator {
                     self.appState.hudState = .captured(appName: context.appName, latencyMs: latencyMs)
                 }
                 self.showHUD(autoDismiss: 1.1)
+                self.scheduleIdleUnload()
             }
         }
     }
 
-    private func cancelDictation() {
+    private func scheduleIdleUnload(after prerequisite: Task<Void, Never>? = nil) {
+        idleUnloadTask?.cancel()
+        let keepWarm = appState.keepCleanupWarm
+        let coreSession = self.coreSession
+        idleUnloadTask = Task {
+            if let prerequisite {
+                _ = await prerequisite.value
+            }
+            if keepWarm {
+                try? await Task.sleep(for: .seconds(Self.idleUnloadDelaySeconds))
+            }
+            guard !Task.isCancelled else { return }
+            _ = await coreSession.unloadIdle()
+        }
+    }
+
+    private func cancelDictation(rearmIdleUnload: Bool = true) {
         guard activeCaptureGeneration != nil
             || activeSpeechGeneration != nil
             || sessionTask != nil
@@ -304,18 +332,24 @@ final class DictationCoordinator {
         audioCapture.onAudioBuffer = nil
         elapsedTimerTask?.cancel()
         elapsedTimerTask = nil
-        sessionTask?.cancel()
+        let previousSessionTask = sessionTask
+        previousSessionTask?.cancel()
         sessionTask = nil
         speechEngine.cancel()
         audioCapture.stopAndDiscard()
         activeContext = nil
         resetAndHideHUD()
 
+        var cancelCoreTask: Task<Void, Never>?
         if customBackend == nil {
             let coreSession = self.coreSession
-            Task {
+            cancelCoreTask = Task {
+                _ = await previousSessionTask?.value
                 await coreSession.cancel()
             }
+        }
+        if rearmIdleUnload {
+            scheduleIdleUnload(after: cancelCoreTask)
         }
     }
 

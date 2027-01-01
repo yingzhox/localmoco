@@ -1,0 +1,448 @@
+//! SHA-256 verified local model weight cache manager.
+//!
+//! Model weights are never bundled in the app installer; they are downloaded on demand,
+//! streamed through [`Sha256Hasher`] into a temporary staging file, and atomically
+//! promoted into `<cache_root>/<model_id>/model.bin` only after checksum verification.
+
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::error::CoreError;
+use crate::models::{ModelDescriptor, Sha256Hasher};
+
+const STREAM_BUF_BYTES: usize = 64 * 1024;
+static PART_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Local installation state of a model in [`ModelStore`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModelInstallStatus {
+    /// Zero-download model (e.g., deterministic rules or OS-provided foundation runtime).
+    BuiltIn,
+    /// Model weights have not yet been downloaded into the local cache.
+    Missing,
+    /// Model weights exist locally (and match `descriptor.sha256` when pinned).
+    Installed { path: PathBuf, size_bytes: u64 },
+    /// Local weight file failed SHA-256 verification against the expected digest.
+    Corrupted {
+        path: PathBuf,
+        expected_sha256: String,
+        actual_sha256: String,
+    },
+}
+
+/// Manages local on-disk model weight storage and streaming SHA-256 verification.
+#[derive(Debug, Clone)]
+pub struct ModelStore {
+    root_dir: PathBuf,
+}
+
+impl ModelStore {
+    #[must_use]
+    pub const fn new(root_dir: PathBuf) -> Self {
+        Self { root_dir }
+    }
+
+    #[must_use]
+    pub fn root_dir(&self) -> &Path {
+        &self.root_dir
+    }
+
+    /// Returns the canonical cache path `<root_dir>/<model_id>/model.bin` after validating
+    /// `model_id` against path traversal.
+    pub fn model_path(&self, model_id: &str) -> Result<PathBuf, CoreError> {
+        let dir = self.model_dir(model_id)?;
+        Ok(dir.join("model.bin"))
+    }
+
+    /// Inspects the local installation status of `descriptor`.
+    ///
+    /// When `descriptor.sha256` is pinned, streams the file in 64 KiB chunks to verify
+    /// integrity without loading the entire weight file into RAM.
+    pub fn status(&self, descriptor: &ModelDescriptor) -> Result<ModelInstallStatus, CoreError> {
+        if descriptor.download_size_mb == 0 {
+            return Ok(ModelInstallStatus::BuiltIn);
+        }
+
+        let path = self.model_path(descriptor.id)?;
+        let meta = match fs::metadata(&path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(ModelInstallStatus::Missing);
+            }
+            Err(err) => {
+                return Err(CoreError::EngineFailure(format!(
+                    "failed to inspect `{}`: {err}",
+                    path.display()
+                )));
+            }
+        };
+        if !meta.is_file() {
+            return Ok(ModelInstallStatus::Missing);
+        }
+
+        if let Some(expected) = descriptor.sha256 {
+            let expected_lower = expected.trim().to_ascii_lowercase();
+            let actual = sha256_file(&path)?;
+            if actual != expected_lower {
+                return Ok(ModelInstallStatus::Corrupted {
+                    path,
+                    expected_sha256: expected_lower,
+                    actual_sha256: actual,
+                });
+            }
+        }
+
+        Ok(ModelInstallStatus::Installed {
+            path,
+            size_bytes: meta.len(),
+        })
+    }
+
+    /// Streams model bytes from `reader` into a staging file while computing SHA-256 on the fly.
+    ///
+    /// Resolves and requires an authoritative SHA-256 digest before touching disk: a catalog pin
+    /// (`descriptor.sha256`) is always authoritative when present, and downloadable weights are
+    /// never promoted without checksum verification. Atomically promotes into
+    /// `<root_dir>/<model_id>/model.bin` only after verification succeeds, removing the staging
+    /// file on any I/O or checksum failure.
+    pub fn install_from_reader<R: Read>(
+        &self,
+        descriptor: &ModelDescriptor,
+        mut reader: R,
+        expected_sha256: Option<&str>,
+    ) -> Result<PathBuf, CoreError> {
+        let authoritative_sha256 = resolve_expected_sha256(descriptor, expected_sha256)?;
+        let model_dir = self.model_dir(descriptor.id)?;
+        fs::create_dir_all(&model_dir).map_err(|err| {
+            CoreError::EngineFailure(format!(
+                "failed to create model cache dir `{}`: {err}",
+                model_dir.display()
+            ))
+        })?;
+
+        let final_path = model_dir.join("model.bin");
+        let seq = PART_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let staging_path = model_dir.join(format!("model.bin.part.{}.{seq}", std::process::id()));
+
+        let write_result = (|| -> Result<String, CoreError> {
+            let mut file = File::create(&staging_path).map_err(|err| {
+                CoreError::EngineFailure(format!(
+                    "failed to create staging file `{}`: {err}",
+                    staging_path.display()
+                ))
+            })?;
+            let mut hasher = Sha256Hasher::new();
+            let mut buf = vec![0u8; STREAM_BUF_BYTES];
+
+            loop {
+                let read_n = reader.read(&mut buf).map_err(|err| {
+                    CoreError::EngineFailure(format!("failed to read model stream: {err}"))
+                })?;
+                if read_n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..read_n]);
+                file.write_all(&buf[..read_n]).map_err(|err| {
+                    CoreError::EngineFailure(format!("failed to write staged model: {err}"))
+                })?;
+            }
+
+            file.sync_all().map_err(|err| {
+                CoreError::EngineFailure(format!("failed to flush staged model: {err}"))
+            })?;
+            Ok(hasher.finalize_hex())
+        })();
+
+        let actual_sha256 = match write_result {
+            Ok(digest) => digest,
+            Err(err) => {
+                let _ = fs::remove_file(&staging_path);
+                return Err(err);
+            }
+        };
+
+        if actual_sha256 != authoritative_sha256 {
+            let _ = fs::remove_file(&staging_path);
+            return Err(CoreError::ChecksumMismatch {
+                expected: authoritative_sha256,
+                actual: actual_sha256,
+            });
+        }
+
+        if let Err(err) = fs::rename(&staging_path, &final_path) {
+            let _ = fs::remove_file(&staging_path);
+            return Err(CoreError::EngineFailure(format!(
+                "failed to promote staged model `{}`: {err}",
+                final_path.display()
+            )));
+        }
+
+        Ok(final_path)
+    }
+
+    /// Removes a cached model directory if present, returning `true` when deleted.
+    /// Maps only `NotFound` to `Ok(false)` and propagates other I/O errors.
+    pub fn remove(&self, model_id: &str) -> Result<bool, CoreError> {
+        let dir = self.model_dir(model_id)?;
+        match fs::remove_dir_all(&dir) {
+            Ok(()) => Ok(true),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(CoreError::EngineFailure(format!(
+                "failed to remove model cache `{}`: {err}",
+                dir.display()
+            ))),
+        }
+    }
+
+    /// Returns total bytes currently occupied by installed `model.bin` files under `root_dir`.
+    #[must_use]
+    pub fn total_cached_bytes(&self) -> u64 {
+        let Ok(entries) = fs::read_dir(&self.root_dir) else {
+            return 0;
+        };
+        let mut total = 0_u64;
+        for entry in entries.flatten() {
+            let candidate = entry.path().join("model.bin");
+            if let Ok(meta) = fs::metadata(candidate)
+                && meta.is_file()
+            {
+                total = total.saturating_add(meta.len());
+            }
+        }
+        total
+    }
+
+    fn model_dir(&self, model_id: &str) -> Result<PathBuf, CoreError> {
+        if !is_safe_model_id(model_id) {
+            return Err(CoreError::UnknownModel(model_id.to_string()));
+        }
+        Ok(self.root_dir.join(model_id))
+    }
+}
+
+fn resolve_expected_sha256(
+    descriptor: &ModelDescriptor,
+    caller_sha256: Option<&str>,
+) -> Result<String, CoreError> {
+    if let Some(pinned) = descriptor.sha256 {
+        let pinned_lower = pinned.trim().to_ascii_lowercase();
+        if let Some(caller) = caller_sha256 {
+            let caller_lower = caller.trim().to_ascii_lowercase();
+            if caller_lower != pinned_lower {
+                return Err(CoreError::ChecksumMismatch {
+                    expected: pinned_lower,
+                    actual: caller_lower,
+                });
+            }
+        }
+        return Ok(pinned_lower);
+    }
+
+    if let Some(caller) = caller_sha256 {
+        let caller_lower = caller.trim().to_ascii_lowercase();
+        if caller_lower.len() == 64 && caller_lower.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Ok(caller_lower);
+        }
+        return Err(CoreError::ChecksumMismatch {
+            expected: "64-character hex SHA-256 digest".to_string(),
+            actual: caller_lower,
+        });
+    }
+
+    Err(CoreError::EngineFailure(format!(
+        "refusing to install `{}` without an expected SHA-256 checksum",
+        descriptor.id
+    )))
+}
+
+fn is_safe_model_id(model_id: &str) -> bool {
+    !model_id.is_empty()
+        && model_id != "."
+        && model_id != ".."
+        && !model_id.contains("..")
+        && model_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+fn sha256_file(path: &Path) -> Result<String, CoreError> {
+    let mut file = File::open(path).map_err(|err| {
+        CoreError::EngineFailure(format!("failed to open `{}`: {err}", path.display()))
+    })?;
+    let mut hasher = Sha256Hasher::new();
+    let mut buf = vec![0u8; STREAM_BUF_BYTES];
+    loop {
+        let read_n = file.read(&mut buf).map_err(|err| {
+            CoreError::EngineFailure(format!("failed to read `{}`: {err}", path.display()))
+        })?;
+        if read_n == 0 {
+            break;
+        }
+        hasher.update(&buf[..read_n]);
+    }
+    Ok(hasher.finalize_hex())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{LanguageCapability, ModelKind, ModelRuntime, find_model, sha256_hex};
+
+    struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        fn new(label: &str) -> Self {
+            let seq = PART_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "localmoco-model-store-{label}-{}-{seq}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).expect("create temp dir");
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn builtin_and_missing_models_report_expected_status() {
+        let dir = TempDirGuard::new("status");
+        let store = ModelStore::new(dir.0.clone());
+
+        let rules = find_model("rules-only").expect("rules-only");
+        assert_eq!(
+            store.status(rules).expect("status"),
+            ModelInstallStatus::BuiltIn
+        );
+
+        let parakeet = find_model("parakeet-redux-coreml").expect("parakeet");
+        assert_eq!(
+            store.status(parakeet).expect("status"),
+            ModelInstallStatus::Missing
+        );
+    }
+
+    #[test]
+    fn install_verifies_checksum_atomically_and_rejects_mismatch_without_residue() {
+        let dir = TempDirGuard::new("install");
+        let store = ModelStore::new(dir.0.clone());
+        let parakeet = find_model("parakeet-redux-coreml").expect("parakeet");
+
+        let payload = b"synthetic-parakeet-weights-payload";
+        let digest = sha256_hex(payload);
+
+        // Rejects installing without any expected checksum (never promotes unverified bytes).
+        let unverified_err = store
+            .install_from_reader(parakeet, &payload[..], None)
+            .expect_err("unverified install must fail");
+        assert!(matches!(unverified_err, CoreError::EngineFailure(_)));
+        assert_eq!(
+            store.status(parakeet).expect("status"),
+            ModelInstallStatus::Missing
+        );
+
+        // Wrong checksum must fail and leave no file behind.
+        let wrong_digest = "0".repeat(64);
+        let err = store
+            .install_from_reader(parakeet, &payload[..], Some(&wrong_digest))
+            .expect_err("checksum mismatch");
+        assert!(matches!(err, CoreError::ChecksumMismatch { .. }));
+        assert_eq!(
+            store.status(parakeet).expect("status"),
+            ModelInstallStatus::Missing
+        );
+        assert_eq!(store.total_cached_bytes(), 0);
+
+        // Valid checksum installs cleanly and reports Installed.
+        let installed_path = store
+            .install_from_reader(parakeet, &payload[..], Some(&digest))
+            .expect("install ok");
+        assert_eq!(
+            store.status(parakeet).expect("status"),
+            ModelInstallStatus::Installed {
+                path: installed_path,
+                size_bytes: payload.len() as u64,
+            }
+        );
+        assert_eq!(store.total_cached_bytes(), payload.len() as u64);
+
+        // Removal deletes the cached directory.
+        assert!(store.remove(parakeet.id).expect("remove"));
+        assert!(!store.remove(parakeet.id).expect("second remove"));
+        assert_eq!(store.total_cached_bytes(), 0);
+    }
+
+    #[test]
+    fn status_detects_corrupted_file_against_pinned_sha256() {
+        let dir = TempDirGuard::new("corrupt");
+        let store = ModelStore::new(dir.0.clone());
+
+        let pinned = ModelDescriptor {
+            id: "pinned-test-model",
+            display_name: "Pinned Test",
+            kind: ModelKind::Asr,
+            runtime: ModelRuntime::OnnxOrt,
+            language_capability: LanguageCapability::EnglishOnly,
+            supports_streaming: true,
+            download_size_mb: 10,
+            active_ram_mb: 16,
+            typical_latency_ms: 50,
+            sha256: Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"), // sha256("abc")
+        };
+
+        // A catalog pin is authoritative and cannot be overridden by a conflicting caller digest.
+        let other_digest = sha256_hex(b"other");
+        let conflict = store
+            .install_from_reader(&pinned, &b"other"[..], Some(&other_digest))
+            .expect_err("catalog pin must override caller digest");
+        assert!(matches!(conflict, CoreError::ChecksumMismatch { .. }));
+
+        let path = store
+            .install_from_reader(&pinned, &b"abc"[..], None)
+            .expect("install pinned");
+        assert!(matches!(
+            store.status(&pinned).expect("valid"),
+            ModelInstallStatus::Installed { .. }
+        ));
+
+        fs::write(&path, b"tampered").expect("corrupt file");
+        assert!(matches!(
+            store.status(&pinned).expect("corrupted"),
+            ModelInstallStatus::Corrupted { .. }
+        ));
+    }
+
+    #[test]
+    fn status_propagates_non_not_found_io_errors() {
+        let dir = TempDirGuard::new("io-err");
+        let store = ModelStore::new(dir.0.clone());
+        let parakeet = find_model("parakeet-redux-coreml").expect("parakeet");
+
+        // Place a regular file where the model directory should be so statting `<file>/model.bin`
+        // fails with a non-NotFound I/O error (`ENOTDIR`) instead of falsely reporting `Missing`.
+        fs::write(dir.0.join(parakeet.id), b"not-a-directory").expect("write blocking file");
+        let err = store
+            .status(parakeet)
+            .expect_err("non-NotFound error must propagate");
+        assert!(matches!(err, CoreError::EngineFailure(_)));
+    }
+
+    #[test]
+    fn rejects_path_traversal_model_ids() {
+        let dir = TempDirGuard::new("traversal");
+        let store = ModelStore::new(dir.0.clone());
+
+        for bad_id in ["", ".", "..", "../escape", "nested/model", "bad\\id"] {
+            assert!(matches!(
+                store.model_path(bad_id),
+                Err(CoreError::UnknownModel(_))
+            ));
+        }
+    }
+}

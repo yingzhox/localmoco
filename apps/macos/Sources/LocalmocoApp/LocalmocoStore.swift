@@ -89,6 +89,11 @@ final class LocalmocoStore: Sendable {
         }
     }
 
+    /// Waits for all previously enqueued asynchronous writes to finish before normal app exit.
+    func flush() {
+        writeQueue.sync {}
+    }
+
     private static func writeSnapshot(_ state: PersistedAppState, to fileURL: URL) throws {
         let dirURL = fileURL.deletingLastPathComponent()
         try FileManager.default.createDirectory(

@@ -113,5 +113,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         coordinator.stopAll()
+        coordinator.appState.flushPersistence()
     }
 }

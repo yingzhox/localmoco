@@ -114,17 +114,27 @@ fn is_filler_word(token: &str) -> bool {
 
 struct PreparedHint<'a> {
     display: &'a str,
-    lower: String,
-    alnum_lower: String,
+    lead: &'a str,
+    core_lower: String,
+    trail: &'a str,
+    fuzzy_key: Option<String>,
     words_lower: Vec<String>,
     has_internal_boundary: bool,
 }
 
-fn unicode_alnum_lower(text: &str) -> String {
-    text.chars()
-        .filter(|c| c.is_alphanumeric())
-        .flat_map(char::to_lowercase)
-        .collect()
+/// Returns a lowercase Unicode alphanumeric key ONLY when `text` contains no unexpected
+/// punctuation (only letters, numbers, and identifier separators `-`, `_`, `.`).
+/// Any other punctuation (such as `,` or `;`) returns `None` so fuzzy matching never deletes it.
+fn fuzzy_identifier_key(text: &str) -> Option<String> {
+    let mut key = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if ch.is_alphanumeric() {
+            key.extend(ch.to_lowercase());
+        } else if !matches!(ch, '-' | '_' | '.') {
+            return None;
+        }
+    }
+    if key.is_empty() { None } else { Some(key) }
 }
 
 fn prepare_hints(hints: &[String]) -> Vec<PreparedHint<'_>> {
@@ -135,20 +145,27 @@ fn prepare_hints(hints: &[String]) -> Vec<PreparedHint<'_>> {
             if trimmed.chars().count() < 2 {
                 return None;
             }
-            let alnum_lower = unicode_alnum_lower(trimmed);
-            if alnum_lower.chars().count() < 2 {
+            let (lead, core, trail) = split_token_affixes(trimmed);
+            if core.is_empty() {
                 return None;
             }
             let words_lower: Vec<String> =
                 trimmed.split_whitespace().map(str::to_lowercase).collect();
-            let has_internal_boundary = words_lower.len() == 1
-                && (trimmed.contains(['-', '_', '.'])
-                    || (trimmed.chars().any(|c| c.is_ascii_lowercase())
-                        && trimmed.chars().skip(1).any(|c| c.is_ascii_uppercase())));
+            let fuzzy_key = if words_lower.len() == 1 && lead.is_empty() && trail.is_empty() {
+                fuzzy_identifier_key(core).filter(|k| k.chars().count() >= 2)
+            } else {
+                None
+            };
+            let has_internal_boundary = fuzzy_key.is_some()
+                && (core.contains(['-', '_', '.'])
+                    || (core.chars().any(|c| c.is_ascii_lowercase())
+                        && core.chars().skip(1).any(|c| c.is_ascii_uppercase())));
             Some(PreparedHint {
                 display: trimmed,
-                lower: trimmed.to_lowercase(),
-                alnum_lower,
+                lead,
+                core_lower: core.to_lowercase(),
+                trail,
+                fuzzy_key,
                 words_lower,
                 has_internal_boundary,
             })
@@ -206,19 +223,17 @@ fn extract_clean_span<'a>(
 }
 
 fn format_with_affixes(lead: &str, replacement: &str, trail: &str) -> String {
-    let effective_lead = if !lead.is_empty() && replacement.starts_with(lead) {
-        ""
+    let (rep_lead, _, rep_trail) = split_token_affixes(replacement);
+    let effective_lead = if !rep_lead.is_empty() && lead.ends_with(rep_lead) {
+        &lead[..lead.len() - rep_lead.len()]
     } else {
         lead
     };
-    let mut effective_trail = trail;
-    if let (Some(rep_last), Some(trail_first)) =
-        (replacement.chars().last(), effective_trail.chars().next())
-        && !rep_last.is_alphanumeric()
-        && rep_last == trail_first
-    {
-        effective_trail = &effective_trail[trail_first.len_utf8()..];
-    }
+    let effective_trail = if !rep_trail.is_empty() && trail.starts_with(rep_trail) {
+        &trail[rep_trail.len()..]
+    } else {
+        trail
+    };
     format!("{effective_lead}{replacement}{effective_trail}")
 }
 
@@ -262,16 +277,18 @@ fn apply_vocabulary_hints(tokens: &[&str], hints: &[String]) -> Vec<String> {
                 break;
             }
 
-            // 1b. Spoken-space identifier match (2-3 words) preserving all Unicode alphanumerics.
+            // 1b. Spoken-space identifier match (2-3 words) rejecting cores with non-separator punctuation.
             if span <= 3 {
-                let mut combined = String::new();
-                for core in &cores {
-                    combined.push_str(&unicode_alnum_lower(core));
-                }
-                if !combined.is_empty()
-                    && let Some(hint) = prepared
-                        .iter()
-                        .find(|h| h.has_internal_boundary && h.alnum_lower == combined)
+                let combined: Option<String> =
+                    cores.iter().try_fold(String::new(), |mut acc, core| {
+                        let part = fuzzy_identifier_key(core)?;
+                        acc.push_str(&part);
+                        Some(acc)
+                    });
+                if let Some(combined) = combined
+                    && let Some(hint) = prepared.iter().find(|h| {
+                        h.has_internal_boundary && h.fuzzy_key.as_deref() == Some(combined.as_str())
+                    })
                 {
                     out.push(format_with_affixes(first_lead, hint.display, last_trail));
                     i += span;
@@ -285,19 +302,23 @@ fn apply_vocabulary_hints(tokens: &[&str], hints: &[String]) -> Vec<String> {
             continue;
         }
 
-        // 2. Single-token case-insensitive match preserving leading/trailing punctuation
-        //    and all Unicode alphanumeric characters.
+        // 2. Single-token match: exact core+affix match (handles `.NET`, `Objective-C++`, `A.I.`)
+        //    or fuzzy separator-only identifier match (never deletes commas or other punctuation).
         let (lead, core, trail) = split_token_affixes(tokens[i]);
         if !core.is_empty() {
             let core_lower = core.to_lowercase();
-            let core_alnum = unicode_alnum_lower(core);
+            let core_fuzzy = fuzzy_identifier_key(core);
 
             if let Some(hint) = prepared.iter().find(|h| {
-                h.words_lower.len() == 1
-                    && (h.lower == core_lower
-                        || (h.has_internal_boundary
-                            && !core_alnum.is_empty()
-                            && h.alnum_lower == core_alnum))
+                if h.words_lower.len() != 1 {
+                    return false;
+                }
+                let exact_match = h.core_lower == core_lower
+                    && (h.lead.is_empty() || lead.ends_with(h.lead))
+                    && (h.trail.is_empty() || trail.starts_with(h.trail));
+                let fuzzy_match =
+                    h.has_internal_boundary && core_fuzzy.is_some() && h.fuzzy_key == core_fuzzy;
+                exact_match || fuzzy_match
             }) {
                 out.push(format_with_affixes(lead, hint.display, trail));
                 i += 1;
@@ -512,22 +533,30 @@ mod tests {
     }
 
     #[test]
-    fn rule_engine_does_not_duplicate_trailing_punctuation_already_in_hint() {
+    fn rule_engine_does_not_duplicate_punctuation_and_preserves_internal_commas() {
         let ctx = ActiveAppContext {
-            vocabulary_hints: vec!["A.I.".to_string()],
+            vocabulary_hints: vec![
+                "A.I.".to_string(),
+                ".NET".to_string(),
+                "Objective-C++".to_string(),
+                "UniFFI".to_string(),
+                "DictationSession".to_string(),
+            ],
             ..ActiveAppContext::default()
         };
         let lang = LanguagePreference::default();
         let req = CleanupRequest {
-            raw_text: "local a.i. and a.i., fast",
+            raw_text: "local a.i. and a.i., (.net), objective-c++ and objective-c++, uni,ffi dicta,tion session",
             confidence: 0.95,
             context: &ctx,
             language: &lang,
             route: CleanupRoute::Local,
         };
         assert_eq!(
-            RuleBasedCleanupEngine.clean(&req).expect("no dup punct"),
-            "local A.I. and A.I., fast"
+            RuleBasedCleanupEngine
+                .clean(&req)
+                .expect("punct overlap & commas"),
+            "local A.I. and A.I., (.NET), Objective-C++ and Objective-C++, uni,ffi dicta,tion session"
         );
     }
 }

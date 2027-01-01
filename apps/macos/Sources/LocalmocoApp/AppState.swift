@@ -290,6 +290,10 @@ final class LocalmocoAppState {
         }
     }
 
+    func flushPersistence() {
+        store.flush()
+    }
+
     private func makePersistedSnapshot(
         historyOverride: [TranscriptHistoryItem]? = nil
     ) -> PersistedAppState {

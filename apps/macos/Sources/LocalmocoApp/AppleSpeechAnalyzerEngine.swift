@@ -31,6 +31,7 @@ final class AppleSpeechAnalyzerEngine: @unchecked Sendable {
         var latestVolatile: String = ""
         var completedCleanly: Bool = false
         var startupFailed: Bool = false
+        var droppedAudio: Bool = false
         var isFinished: Bool = false
         var finishContinuation: CheckedContinuation<SpeechRecognitionOutput?, Never>?
     }
@@ -120,6 +121,7 @@ final class AppleSpeechAnalyzerEngine: @unchecked Sendable {
                 s.latestVolatile = ""
                 s.completedCleanly = false
                 s.startupFailed = false
+                s.droppedAudio = false
                 s.isFinished = false
                 return (s.generation, prevAnalyzer, prevWakeup, prevFeeder, prevConsumer, prevFinish)
             }
@@ -160,7 +162,13 @@ final class AppleSpeechAnalyzerEngine: @unchecked Sendable {
                         targetFormat: targetFormat,
                         converter: converter
                     ) {
-                        analyzerContinuation.yield(AnalyzerInput(buffer: pcm))
+                        if case .dropped = analyzerContinuation.yield(AnalyzerInput(buffer: pcm)) {
+                            self.state.withLockUnchecked { s in
+                                if s.generation == generation {
+                                    s.droppedAudio = true
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -175,7 +183,6 @@ final class AppleSpeechAnalyzerEngine: @unchecked Sendable {
         }
 
         let partialCallback = onPartial
-        let readinessCallback = onReadinessChanged
         let consumerTask = Task { [weak self] in
             guard let self else { return }
             do {
@@ -193,16 +200,13 @@ final class AppleSpeechAnalyzerEngine: @unchecked Sendable {
                 }
                 self.markStreamEnded(generation: generation, cleanly: true, startupFailed: false)
             } catch {
-                // Mark unavailable so subsequent dictations route directly to legacy SFSpeechRecognizer.
-                self.state.withLockUnchecked { s in
-                    s.isAssetInstalled = false
+                let isCurrentGeneration: Bool = self.state.withLockUnchecked {
+                    $0.generation == generation
                 }
-                if let readinessCallback {
-                    await MainActor.run {
-                        readinessCallback(false)
-                    }
-                }
+                guard isCurrentGeneration, !Task.isCancelled else { return }
                 self.markStreamEnded(generation: generation, cleanly: false, startupFailed: true)
+                // Re-probe asset readiness instead of permanently disabling SpeechAnalyzer on a transient error.
+                self.prepareIfAvailable()
             }
         }
 
@@ -228,6 +232,7 @@ final class AppleSpeechAnalyzerEngine: @unchecked Sendable {
                 s.ringBuffer[s.ringWriteIndex] = sample
                 s.ringWriteIndex = (s.ringWriteIndex + 1) % capacity
                 if s.ringCount == capacity {
+                    s.droppedAudio = true
                     s.ringReadIndex = (s.ringReadIndex + 1) % capacity
                 } else {
                     s.ringCount += 1
@@ -264,7 +269,7 @@ final class AppleSpeechAnalyzerEngine: @unchecked Sendable {
             let immediate: SpeechRecognitionOutput?? = state.withLockUnchecked { s in
                 guard s.generation == generation else { return .some(nil) }
                 if s.isFinished {
-                    if s.startupFailed {
+                    if s.startupFailed || s.droppedAudio {
                         return .some(nil)
                     }
                     let combined = Self.combinedTranscript(
@@ -319,6 +324,7 @@ final class AppleSpeechAnalyzerEngine: @unchecked Sendable {
                 s.latestVolatile = ""
                 s.completedCleanly = false
                 s.startupFailed = false
+                s.droppedAudio = false
                 s.isFinished = false
                 return (analyzer, wakeup, feeder, consumer, finish)
             }
@@ -385,7 +391,7 @@ final class AppleSpeechAnalyzerEngine: @unchecked Sendable {
                 s.startupFailed = startupFailed
                 guard let cont = s.finishContinuation else { return nil }
                 s.finishContinuation = nil
-                if startupFailed {
+                if startupFailed || s.droppedAudio {
                     return (cont, nil)
                 }
                 let combined = Self.combinedTranscript(
@@ -412,7 +418,7 @@ final class AppleSpeechAnalyzerEngine: @unchecked Sendable {
             state.withLockUnchecked { s in
                 guard s.generation == generation, let cont = s.finishContinuation else { return nil }
                 s.finishContinuation = nil
-                if s.startupFailed {
+                if s.startupFailed || s.droppedAudio {
                     return (cont, nil)
                 }
                 let combined = Self.combinedTranscript(

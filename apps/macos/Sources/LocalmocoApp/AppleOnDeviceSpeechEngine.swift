@@ -108,13 +108,12 @@ final class AppleOnDeviceSpeechEngine: @unchecked Sendable {
         activeRequest?.append(buffer)
     }
 
-    /// Fallback path: transcribes already-captured 16 kHz mono samples via `SFSpeechRecognizer`
-    /// if the modern macOS 26 `SpeechAnalyzer` fails asynchronously during startup.
-    func transcribeBuffered(
+    /// Starts a buffered `SFSpeechRecognizer` fallback request for already-captured 16 kHz mono samples
+    /// and returns its generation token so callers can serialize starting on `@MainActor`.
+    func startBuffered(
         samples16k: [Float],
-        languageMode: LanguageModeOption,
-        timeoutMs: Int = 800
-    ) async -> SpeechRecognitionOutput? {
+        languageMode: LanguageModeOption
+    ) -> UInt64? {
         guard !samples16k.isEmpty,
               let format = AVAudioFormat(
                   commonFormat: .pcmFormatFloat32,
@@ -142,7 +141,7 @@ final class AppleOnDeviceSpeechEngine: @unchecked Sendable {
             return nil
         }
         append(buffer: buffer, generation: gen)
-        return await finish(generation: gen, timeoutMs: timeoutMs)
+        return gen
     }
 
     /// Ends audio input and waits up to `timeoutMs` for the final transcript,

@@ -284,30 +284,27 @@ final class DictationCoordinator {
             } else if let speechGen {
                 let speechOut: SpeechRecognitionOutput?
                 if usedModernSpeech {
+                    var modernOut: SpeechRecognitionOutput?
                     #if compiler(>=6.2)
                     if #available(macOS 26.0, *), let modern = modernStorage as? AppleSpeechAnalyzerEngine {
-                        if let modernOut = await modern.finish(generation: speechGen) {
-                            speechOut = modernOut
-                        } else {
-                            // Preserve already-captured audio by falling back to SFSpeechRecognizer
-                            // if SpeechAnalyzer failed asynchronously on startup.
-                            speechOut = await speechEngine.transcribeBuffered(
-                                samples16k: samples,
-                                languageMode: languageMode
-                            )
-                        }
-                    } else {
-                        speechOut = await speechEngine.transcribeBuffered(
-                            samples16k: samples,
-                            languageMode: languageMode
-                        )
+                        modernOut = await modern.finish(generation: speechGen)
                     }
-                    #else
-                    speechOut = await speechEngine.transcribeBuffered(
-                        samples16k: samples,
-                        languageMode: languageMode
-                    )
                     #endif
+                    if let modernOut {
+                        speechOut = modernOut
+                    } else if !Task.isCancelled,
+                              let fallbackGen = await MainActor.run(body: { [weak self] in
+                                  self?.startBufferedLegacyFallbackIfActive(
+                                      sessionID: currentSessionID,
+                                      samples16k: samples,
+                                      languageMode: languageMode
+                                  )
+                              })
+                    {
+                        speechOut = await speechEngine.finish(generation: fallbackGen, timeoutMs: 800)
+                    } else {
+                        speechOut = nil
+                    }
                 } else {
                     speechOut = await speechEngine.finish(generation: speechGen)
                 }
@@ -438,6 +435,15 @@ final class DictationCoordinator {
                 hudPanel?.show(placement: appState.hudPlacement)
             }
         }
+    }
+
+    private func startBufferedLegacyFallbackIfActive(
+        sessionID: UInt64,
+        samples16k: [Float],
+        languageMode: LanguageModeOption
+    ) -> UInt64? {
+        guard !Task.isCancelled, activeSessionID == sessionID else { return nil }
+        return speechEngine.startBuffered(samples16k: samples16k, languageMode: languageMode)
     }
 
     private func startModernSpeechIfReady(languageMode: LanguageModeOption) -> UInt64? {

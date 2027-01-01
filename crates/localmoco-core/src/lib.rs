@@ -26,6 +26,7 @@ pub use cleanup::{
 };
 pub use config::{
     AppConfig, AudioFrontendConfig, ConfigDiagnostic, DiagnosticSeverity, HudPlacement,
+    RuntimeMemoryConfig,
 };
 pub use context::{
     ActiveAppContext, PrivacyPolicy, extract_window_vocabulary_hints, merge_vocabulary_hints,

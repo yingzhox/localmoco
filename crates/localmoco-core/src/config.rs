@@ -67,12 +67,56 @@ impl Default for AudioFrontendConfig {
     }
 }
 
+/// Empirically tuned memory & runtime parameters for local ASR and cleanup engines.
+///
+/// Defaults reflect verified Apple Silicon (M4 Pro) measurements in `docs/benchmarks.md`:
+/// - `llama.cpp`: `n_ctx = 512`, `Q8_0` KV cache + flash attention, and `use_mmap = true`
+///   (zero-copy unified memory on macOS; `use_mmap = false` doubled `phys_footprint`).
+/// - `CoreML`: `.cpuAndGPU` for 2-bit LUT models (`parakeet-redux-coreml`), avoiding
+///   macOS 26 ANE compilation failures (`874 MB -> 342 MB` footprint, `2.5 GB -> 457 MB` Peak RSS).
+/// - `ONNX`: segment long utterances (`<=15 s`) so non-streaming attention models
+///   (`sensevoice-small`) stay at `348 MB` instead of retaining `966 MB` activation arenas.
+/// - `MLX`: cap Metal cache (`64 MB`) and clear after each finalize (`3.76 GB -> 2.25 GB`).
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RuntimeMemoryConfig {
+    /// Context window for local cleanup LLMs (dictations fit well inside 512 tokens).
+    pub cleanup_ctx_tokens: u32,
+    /// Quantize K/V cache to `Q8_0` (requires flash attention); saves ~80 MB on 0.6B models.
+    pub cleanup_kv_quant_q8: bool,
+    /// Keep `mmap` enabled when offloading to Metal unified memory (2× lower `phys_footprint`).
+    pub use_mmap_with_metal: bool,
+    /// Maximum utterance segment length (seconds) before chunking offline ONNX ASR models.
+    pub onnx_max_segment_secs: u32,
+    /// Use `.cpuAndGPU` instead of `.all` for `CoreML` 2-bit LUT models on macOS 26+.
+    pub coreml_avoid_ane_for_lut_models: bool,
+    /// Metal allocator cache limit (MB) for MLX engines (`0` disables caching).
+    pub mlx_cache_limit_mb: u32,
+    /// Unload ASR before running cleanup LLM to halve peak combined RAM on 8 GB machines.
+    pub low_memory_sequential: bool,
+}
+
+impl Default for RuntimeMemoryConfig {
+    fn default() -> Self {
+        Self {
+            cleanup_ctx_tokens: 512,
+            cleanup_kv_quant_q8: true,
+            use_mmap_with_metal: true,
+            onnx_max_segment_secs: 15,
+            coreml_avoid_ane_for_lut_models: true,
+            mlx_cache_limit_mb: 64,
+            low_memory_sequential: false,
+        }
+    }
+}
+
 /// Persistent user configuration shared across macOS and Windows shells.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AppConfig {
     pub asr_model_id: String,
     pub cleanup_model_id: String,
     pub audio_frontend: AudioFrontendConfig,
+    pub runtime_memory: RuntimeMemoryConfig,
     pub language: LanguagePreference,
     pub keep_cleanup_warm: bool,
     /// Seconds of inactivity before unloading warm model weights to preserve `<40 MB` idle RAM.
@@ -87,8 +131,9 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             asr_model_id: "parakeet-redux-coreml".to_string(),
-            cleanup_model_id: "qwen35-0.8b-q4".to_string(),
+            cleanup_model_id: "flowscribe-350m-q4".to_string(),
             audio_frontend: AudioFrontendConfig::default(),
+            runtime_memory: RuntimeMemoryConfig::default(),
             language: LanguagePreference::default(),
             keep_cleanup_warm: true,
             idle_unload_secs: 900,
@@ -209,6 +254,12 @@ mod tests {
         assert_eq!(config.validate(), Vec::new());
         assert!(!config.privacy.allow_cloud_boost);
         assert_eq!(config.idle_unload_secs, 900);
+        assert_eq!(config.runtime_memory.cleanup_ctx_tokens, 512);
+        assert!(config.runtime_memory.cleanup_kv_quant_q8);
+        assert!(config.runtime_memory.use_mmap_with_metal);
+        assert!(config.runtime_memory.coreml_avoid_ane_for_lut_models);
+        assert_eq!(config.runtime_memory.onnx_max_segment_secs, 15);
+        assert_eq!(config.runtime_memory.mlx_cache_limit_mb, 64);
     }
 
     #[test]

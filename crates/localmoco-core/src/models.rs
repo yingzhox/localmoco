@@ -346,9 +346,9 @@ const BUILTIN_MODELS: &[ModelDescriptor] = &[
         param_count_millions: 600,
         // Verified FluidAudio CoreML bundle on disk (214 MB; raw safetensors 178 MB).
         download_size_mb: 214,
-        // Measured Apple M4 Pro phys_footprint (ANE compile fell back; Peak RSS 2525 MB).
-        active_ram_mb: 874,
-        typical_latency_ms: 61,
+        // Measured Apple M4 Pro phys_footprint with `.cpuAndGPU` (Peak RSS: 457 MB; avoids ANE compile fail).
+        active_ram_mb: 342,
+        typical_latency_ms: 71,
         license: "CC-BY-4.0",
         sha256: None,
         metrics: Some(ModelMetrics {
@@ -524,9 +524,9 @@ const BUILTIN_MODELS: &[ModelDescriptor] = &[
         param_count_millions: 234,
         // Verified sherpa-onnx INT8 ONNX bundle (228.5 MiB / 239.6 MB).
         download_size_mb: 240,
-        // Measured Apple M4 Pro phys_footprint (Peak RSS: 992 MB).
-        active_ram_mb: 966,
-        typical_latency_ms: 42,
+        // Measured Apple M4 Pro onnxruntime phys_footprint on <=15s utterances (Peak RSS: 376 MB).
+        active_ram_mb: 348,
+        typical_latency_ms: 37,
         license: "MIT",
         sha256: None,
         metrics: Some(ModelMetrics {
@@ -546,9 +546,9 @@ const BUILTIN_MODELS: &[ModelDescriptor] = &[
         param_count_millions: 600,
         // Verified FermionResearch/Phonon-2.5-English archive (156.1 MiB / 158 MB).
         download_size_mb: 158,
-        // Measured Apple M4 Pro fermion-research[mlx] phys_footprint (Peak RSS: 2662 MB).
-        active_ram_mb: 3761,
-        typical_latency_ms: 48,
+        // Measured Apple M4 Pro MLX phys_footprint with 64 MB cache cap (Peak RSS: 2112 MB).
+        active_ram_mb: 2249,
+        typical_latency_ms: 33,
         license: "CC-BY-4.0",
         sha256: None,
         metrics: Some(ModelMetrics {
@@ -625,9 +625,9 @@ const BUILTIN_MODELS: &[ModelDescriptor] = &[
         param_count_millions: 350,
         // Verified Abdullahu5mani/FlowScribe-350M-GGUF Q4_K_M (212.3 MiB / 222.7 MB).
         download_size_mb: 223,
-        // Measured Apple M4 Pro Metal phys_footprint (Peak RSS: 430 MB).
-        active_ram_mb: 244,
-        typical_latency_ms: 102,
+        // Measured Apple M4 Pro Metal phys_footprint with n_ctx=512 + Q8_0 KV + mmap (Peak RSS: 415 MB).
+        active_ram_mb: 226,
+        typical_latency_ms: 97,
         license: "Apache-2.0",
         sha256: None,
         metrics: Some(ModelMetrics {
@@ -649,8 +649,8 @@ const BUILTIN_MODELS: &[ModelDescriptor] = &[
         param_count_millions: 600,
         // Verified spokenly/cleanup-1-gguf Q8_0 (609.8 MiB / 639.4 MB).
         download_size_mb: 639,
-        // Measured Apple M4 Pro Metal phys_footprint (Peak RSS: 907 MB incl. mmap).
-        active_ram_mb: 341,
+        // Measured Apple M4 Pro Metal phys_footprint with n_ctx=512 + Q8_0 KV + mmap (Peak RSS: 832 MB).
+        active_ram_mb: 256,
         typical_latency_ms: 69,
         license: "Apache-2.0",
         sha256: None,
@@ -694,8 +694,8 @@ const BUILTIN_MODELS: &[ModelDescriptor] = &[
         param_count_millions: 600,
         // Verified upstream GGUF (`s1-mini-q4_k_m.gguf`: 461.8 MiB / 484.2 MB).
         download_size_mb: 484,
-        // Measured Apple M4 Pro Metal phys_footprint (Peak RSS: 777 MB incl. mmap).
-        active_ram_mb: 356,
+        // Measured Apple M4 Pro Metal phys_footprint with n_ctx=512 + Q8_0 KV + mmap (Peak RSS: 683 MB).
+        active_ram_mb: 255,
         typical_latency_ms: 68,
         license: "Apache-2.0 (S1-mini)",
         sha256: None,

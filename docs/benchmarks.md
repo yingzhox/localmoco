@@ -73,6 +73,23 @@ Real raw ASR hypotheses piped directly into the cleanup LLMs and scored against 
 
 ---
 
+## 4. Verified RAM Optimization Experiments (Apple M4 Pro)
+
+Every proposed RAM mitigation was tested in isolated subprocesses before encoding the winning defaults into `RuntimeMemoryConfig` ([`crates/localmoco-core/src/config.rs`](../crates/localmoco-core/src/config.rs)):
+
+| Model / Engine | Optimization Tested | Before (`phys_footprint` / Peak RSS) | **After (`phys_footprint` / Peak RSS)** | Latency / Load Impact | Verdict |
+| :--- | :--- | ---: | ---: | :--- | :--- |
+| **`parakeet-redux-coreml`** | `MLModelConfiguration.computeUnits = .cpuAndGPU` | 874 MB / 2,525 MB (`161 s` cold, ANE fail) | **342 MB / 457 MB** (**−61% / −82%!**) | Cold load `161 s -> 1.18 s` (137× faster); `71.4 ms` p50 | **KEEP** — restores `<500 MB` tier! |
+| **`sensevoice-small`** | Direct `onnxruntime` on `<=15 s` utterances (avoiding 35 s arena spike) | 966 MB / 992 MB | **348 MB / 376 MB** (**−64% / −62%!**) | `36.5 ms` p50 | **KEEP** — restores `<500 MB` tier! |
+| **`s1-mini-q4`** (`llama.cpp`) | `n_ctx = 512`, `type_k/v = Q8_0`, `flash_attn`, `use_mmap = true` | 338 MB / 758 MB | **255 MB / 683 MB** (**−25%**) | Cold load `327 ms -> 146 ms` (2.2× faster) | **KEEP** |
+| **`spokenly-cleanup-1`** (`llama.cpp`) | `n_ctx = 512`, `type_k/v = Q8_0`, `flash_attn`, `use_mmap = true` | 335 MB / 901 MB | **256 MB / 832 MB** (**−24%**) | Cold load `374 ms -> 155 ms` (2.4× faster) | **KEEP** |
+| **`flowscribe-350m-q4`** (`llama.cpp`) | `n_ctx = 512`, `type_k/v = Q8_0`, `flash_attn`, `use_mmap = true` | 230 MB / 416 MB | **226 MB / 415 MB** | Cold load `244 ms -> 111 ms` (2.2× faster); `96.8 ms` p50 | **KEEP** |
+| **`phonon-2.5-en`** (`fermion` MLX) | `mx.set_cache_limit(64 MB)` + `mx.clear_cache()` | 3,761 MB / 2,662 MB | **2,249 MB / 2,112 MB** (**−40%**) | `32.7 ms` p50 | **KEEP** (still `>500 MB` due to `1.24 GB` unpacked MLX tensors) |
+| `llama.cpp` `use_mmap = false` | Disabling `mmap` with Metal offload | 230 MB / 416 MB | **495 MB / 475 MB** (**+115% WORSE!**) | — | **REJECT** — Apple Silicon unified memory relies on zero-copy `mmap` |
+| `onnxruntime` `no_arena` / `shrink` | Disabling `BFCArena` / per-run shrink on 3–6 s clips | 348 MB (SenseVoice) / 382 MB (Moonshine) | **395–451 MB** (**WORSE** + slower) | `+15–19 ms` slower | **REJECT** — keep default `BFCArena` + cap segment length to `<=15 s` |
+
+---
+
 ## Reproducing the Built-In Harness
 
 ```bash

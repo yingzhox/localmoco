@@ -9,11 +9,13 @@ use std::path::PathBuf;
 use std::ptr;
 
 use localmoco_core::{
-    ActiveAppContext, AudioFormat, AudioFrame, AudioFrontendConfig, CleanupEngine, CleanupRequest,
-    CleanupRoute, CompatibilityStatus, CoreError, DictationSession, EnergyVad, FrameChunker,
-    HybridCleanupEngine, LanguagePreference, ModelInstallStatus, ModelStore, PrivacyPolicy,
-    RuleBasedCleanupEngine, SilenceTimeoutTurnDetector, TranscriptChunk, TranscriptionEngine,
-    TurnDecision, check_language_compatibility, find_model, merge_vocabulary_hints,
+    ActiveAppContext, AudioFormat, AudioFrame, AudioFrontendConfig, CleanupEngine,
+    CleanupPromptFormat, CleanupRequest, CleanupRoute, CompatibilityStatus, CoreError,
+    DictationSession, EnergyVad, FrameChunker, HybridCleanupEngine, LanguagePreference,
+    MetricSource, ModelInstallStatus, ModelStore, PrivacyPolicy, RuleBasedCleanupEngine,
+    SilenceTimeoutTurnDetector, TranscriptChunk, TranscriptionEngine, TurnDecision,
+    build_cleanup_prompt_for_model, check_language_compatibility, find_model,
+    merge_vocabulary_hints, sanitize_llm_cleanup_output,
 };
 
 #[cfg(test)]
@@ -33,6 +35,18 @@ const MODEL_INSTALLED: u8 = 1;
 const MODEL_CORRUPTED: u8 = 2;
 const MODEL_BUILTIN: u8 = 3;
 const MODEL_UNKNOWN: u8 = 255;
+
+const PROMPT_FLOWSCRIBE: u8 = 0;
+const PROMPT_SPOKENLY: u8 = 1;
+const PROMPT_S1_MINI: u8 = 2;
+const PROMPT_PLAIN_CHAT: u8 = 3;
+const PROMPT_STRUCTURED_JSON: u8 = 4;
+const PROMPT_GEMMA_TURN: u8 = 5;
+
+const METRIC_SOURCE_MEASURED: u8 = 0;
+const METRIC_SOURCE_REFERENCE: u8 = 1;
+const METRIC_SOURCE_BASELINE: u8 = 2;
+const METRIC_SOURCE_NONE: u8 = 255;
 
 const DEFAULT_FRAME_MS: u32 = 30;
 
@@ -1023,6 +1037,219 @@ pub unsafe extern "C" fn localmoco_cleanup_text_v2(
     .unwrap_or(false)
 }
 
+/// Builds a model-specific rendered completion prompt for `model_id` using `localmoco-core`'s
+/// empirically validated prompt adapters.
+///
+/// Always initializes `*out_rendered_prompt = NULL` before returning `false` on error.
+///
+/// # Safety
+/// String input pointers must each be null or valid NUL-terminated C strings.
+/// Any non-null output pointer must be valid and writable; any non-null string written to
+/// `out_rendered_prompt` must be freed with [`localmoco_string_free`].
+#[allow(unsafe_code, clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn localmoco_build_cleanup_prompt(
+    model_id: *const c_char,
+    raw_text: *const c_char,
+    app_id: *const c_char,
+    app_name: *const c_char,
+    surrounding_text: *const c_char,
+    window_title: *const c_char,
+    vocabulary_hints: *const c_char,
+    lang_mode: u8,
+    out_format: *mut u8,
+    out_rendered_prompt: *mut *mut c_char,
+) -> bool {
+    catch_unwind(AssertUnwindSafe(|| {
+        if !out_rendered_prompt.is_null() {
+            // SAFETY: Caller guarantees `out_rendered_prompt` is writable when non-null.
+            unsafe {
+                *out_rendered_prompt = ptr::null_mut();
+            }
+        }
+
+        // SAFETY: String pointers are null-checked inside `c_str_to_string`.
+        let Some(id) = (unsafe { c_str_to_string(model_id) }) else {
+            return false;
+        };
+        let Some(raw) = (unsafe { c_str_to_string(raw_text) }) else {
+            return false;
+        };
+        let custom_vocab: Vec<String> =
+            if let Some(raw_hints) = unsafe { c_str_to_string(vocabulary_hints) } {
+                raw_hints
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty())
+                    .map(ToOwned::to_owned)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+        let title = unsafe { c_str_to_string(window_title) };
+        let merged_hints = merge_vocabulary_hints(&custom_vocab, title.as_deref());
+
+        let context = ActiveAppContext {
+            app_id: unsafe { c_str_to_string(app_id) }.unwrap_or_default(),
+            app_name: unsafe { c_str_to_string(app_name) }.unwrap_or_default(),
+            surrounding_text: unsafe { c_str_to_string(surrounding_text) },
+            vocabulary_hints: merged_hints,
+        };
+        let language = decode_language_mode(lang_mode);
+        let request = CleanupRequest {
+            raw_text: &raw,
+            confidence: 0.90,
+            context: &context,
+            language: &language,
+            route: CleanupRoute::Local,
+        };
+
+        let formatted = build_cleanup_prompt_for_model(&id, &request);
+        let format_code = match formatted.format {
+            CleanupPromptFormat::FlowScribe => PROMPT_FLOWSCRIBE,
+            CleanupPromptFormat::Spokenly => PROMPT_SPOKENLY,
+            CleanupPromptFormat::S1Mini => PROMPT_S1_MINI,
+            CleanupPromptFormat::PlainChat => PROMPT_PLAIN_CHAT,
+            CleanupPromptFormat::StructuredJson => PROMPT_STRUCTURED_JSON,
+            CleanupPromptFormat::GemmaTurn => PROMPT_GEMMA_TURN,
+        };
+
+        // SAFETY: Output pointers are null-checked before dereferencing.
+        unsafe {
+            if !out_format.is_null() {
+                *out_format = format_code;
+            }
+            write_owned_c_string(out_rendered_prompt, &formatted.rendered_completion);
+        }
+        true
+    }))
+    .unwrap_or(false)
+}
+
+/// Strips only a recognized leading `<think>...</think>` reasoning envelope and outer whitespace
+/// from a local LLM response, preserving any later literal `<think>` markup verbatim.
+///
+/// Returns `true` and writes an owned UTF-8 string to `*out_cleaned` when non-empty; returns
+/// `false` and sets `*out_cleaned = NULL` if null, empty after sanitization, or starting with
+/// an unclosed leading `<think>` envelope.
+///
+/// # Safety
+/// `raw_output` must be null or a valid NUL-terminated C string.
+/// `out_cleaned`, when non-null, must be a valid writable pointer; any non-null string written
+/// to it must be freed with [`localmoco_string_free`].
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn localmoco_sanitize_llm_output(
+    raw_output: *const c_char,
+    out_cleaned: *mut *mut c_char,
+) -> bool {
+    catch_unwind(AssertUnwindSafe(|| {
+        if !out_cleaned.is_null() {
+            // SAFETY: Caller guarantees `out_cleaned` is writable when non-null.
+            unsafe {
+                *out_cleaned = ptr::null_mut();
+            }
+        }
+
+        // SAFETY: `raw_output` is null-checked inside `c_str_to_string`.
+        let Some(raw) = (unsafe { c_str_to_string(raw_output) }) else {
+            return false;
+        };
+        let Some(cleaned) = sanitize_llm_cleanup_output(&raw) else {
+            return false;
+        };
+
+        // SAFETY: `out_cleaned` is null-checked inside `write_owned_c_string`.
+        unsafe {
+            write_owned_c_string(out_cleaned, &cleaned);
+        }
+        true
+    }))
+    .unwrap_or(false)
+}
+
+/// Reads authoritative active RAM, latency, and benchmark metrics for `model_id` from
+/// `localmoco-core`'s built-in catalog.
+///
+/// Always initializes output pointers when non-null. Returns `false` if `model_id` is null or
+/// not found in the catalog. Any non-null string written to `*out_quality_label` must be freed
+/// with [`localmoco_string_free`].
+///
+/// # Safety
+/// `model_id` must be null or a valid NUL-terminated C string.
+/// All non-null output pointers must be valid and writable.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn localmoco_model_metrics(
+    model_id: *const c_char,
+    out_active_ram_mb: *mut u32,
+    out_typical_latency_ms: *mut u32,
+    out_quality_score: *mut u8,
+    out_speed_score: *mut u8,
+    out_metric_source: *mut u8,
+    out_quality_label: *mut *mut c_char,
+) -> bool {
+    catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: Output pointers are null-checked before initialization.
+        unsafe {
+            if !out_active_ram_mb.is_null() {
+                *out_active_ram_mb = 0;
+            }
+            if !out_typical_latency_ms.is_null() {
+                *out_typical_latency_ms = 0;
+            }
+            if !out_quality_score.is_null() {
+                *out_quality_score = 0;
+            }
+            if !out_speed_score.is_null() {
+                *out_speed_score = 0;
+            }
+            if !out_metric_source.is_null() {
+                *out_metric_source = METRIC_SOURCE_NONE;
+            }
+            if !out_quality_label.is_null() {
+                *out_quality_label = ptr::null_mut();
+            }
+        }
+
+        // SAFETY: `model_id` is null-checked inside `c_str_to_string`.
+        let Some(id) = (unsafe { c_str_to_string(model_id) }) else {
+            return false;
+        };
+        let Some(descriptor) = find_model(&id) else {
+            return false;
+        };
+
+        // SAFETY: Output pointers are null-checked before dereferencing.
+        unsafe {
+            if !out_active_ram_mb.is_null() {
+                *out_active_ram_mb = descriptor.active_ram_mb;
+            }
+            if !out_typical_latency_ms.is_null() {
+                *out_typical_latency_ms = descriptor.typical_latency_ms;
+            }
+            if let Some(metrics) = descriptor.metrics {
+                if !out_quality_score.is_null() {
+                    *out_quality_score = metrics.quality_score;
+                }
+                if !out_speed_score.is_null() {
+                    *out_speed_score = metrics.speed_score;
+                }
+                if !out_metric_source.is_null() {
+                    *out_metric_source = match metrics.source {
+                        MetricSource::Measured => METRIC_SOURCE_MEASURED,
+                        MetricSource::Reference => METRIC_SOURCE_REFERENCE,
+                        MetricSource::Baseline => METRIC_SOURCE_BASELINE,
+                    };
+                }
+                write_owned_c_string(out_quality_label, metrics.quality_label);
+            }
+        }
+        true
+    }))
+    .unwrap_or(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1403,6 +1630,139 @@ mod tests {
             }
 
             localmoco_session_free(handle);
+        }
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn c_abi_builds_model_specific_prompts_and_sanitizes_llm_output() {
+        let model = CString::new("flowscribe-350m-q4").expect("model");
+        let raw = CString::new("uh open settings view").expect("raw");
+        let app_id = CString::new("com.todesktop.cursor").expect("app_id");
+        let app_name = CString::new("Cursor").expect("app_name");
+        let window_title = CString::new("SettingsView.swift — Cursor").expect("title");
+        let vocab = CString::new("Localmoco\n").expect("vocab");
+        let mut format_code: u8 = 255;
+        let mut prompt_ptr: *mut c_char = ptr::null_mut();
+
+        unsafe {
+            assert!(localmoco_build_cleanup_prompt(
+                model.as_ptr(),
+                raw.as_ptr(),
+                app_id.as_ptr(),
+                app_name.as_ptr(),
+                ptr::null(),
+                window_title.as_ptr(),
+                vocab.as_ptr(),
+                LANG_ENGLISH,
+                &raw mut format_code,
+                &raw mut prompt_ptr,
+            ));
+            assert_eq!(format_code, PROMPT_FLOWSCRIBE);
+            assert!(!prompt_ptr.is_null());
+            let prompt = CStr::from_ptr(prompt_ptr).to_string_lossy().into_owned();
+            assert!(prompt.contains("<app=code_editor>"));
+            assert!(prompt.contains("SettingsView"));
+            assert!(prompt.contains("<text>uh open settings view</text>"));
+            localmoco_string_free(prompt_ptr);
+
+            // Null raw_text fails cleanly.
+            prompt_ptr = ptr::null_mut();
+            assert!(!localmoco_build_cleanup_prompt(
+                model.as_ptr(),
+                ptr::null(),
+                app_id.as_ptr(),
+                app_name.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                LANG_ENGLISH,
+                &raw mut format_code,
+                &raw mut prompt_ptr,
+            ));
+            assert!(prompt_ptr.is_null());
+
+            // Sanitize strips `<think>` blocks and rejects empty output.
+            let leaked = CString::new("<think>plan</think>\nOpen SettingsView.").expect("leaked");
+            let mut cleaned_ptr: *mut c_char = ptr::null_mut();
+            assert!(localmoco_sanitize_llm_output(
+                leaked.as_ptr(),
+                &raw mut cleaned_ptr
+            ));
+            assert!(!cleaned_ptr.is_null());
+            assert_eq!(
+                CStr::from_ptr(cleaned_ptr).to_string_lossy(),
+                "Open SettingsView."
+            );
+            localmoco_string_free(cleaned_ptr);
+
+            let empty_think = CString::new("<think>stuck").expect("stuck");
+            assert!(!localmoco_sanitize_llm_output(
+                empty_think.as_ptr(),
+                &raw mut cleaned_ptr
+            ));
+            assert!(cleaned_ptr.is_null());
+        }
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn c_abi_reads_authoritative_catalog_metrics() {
+        let flowscribe = CString::new("flowscribe-350m-q4").expect("flowscribe");
+        let qwen35 = CString::new("qwen35-0.8b-q4").expect("qwen35");
+        let unknown = CString::new("no-such-model").expect("unknown");
+
+        let mut ram_mb: u32 = 0;
+        let mut latency_ms: u32 = 0;
+        let mut quality: u8 = 0;
+        let mut speed: u8 = 0;
+        let mut source: u8 = 0;
+        let mut label_ptr: *mut c_char = ptr::null_mut();
+
+        unsafe {
+            assert!(localmoco_model_metrics(
+                flowscribe.as_ptr(),
+                &raw mut ram_mb,
+                &raw mut latency_ms,
+                &raw mut quality,
+                &raw mut speed,
+                &raw mut source,
+                &raw mut label_ptr,
+            ));
+            assert_eq!(ram_mb, 226);
+            assert_eq!(latency_ms, 97);
+            assert_eq!(quality, 5);
+            assert_eq!(speed, 4);
+            assert_eq!(source, METRIC_SOURCE_MEASURED);
+            assert!(!label_ptr.is_null());
+            assert_eq!(CStr::from_ptr(label_ptr).to_string_lossy(), "88% EN ZER");
+            localmoco_string_free(label_ptr);
+
+            // Model with no benchmark metrics yet still returns RAM/latency and SOURCE_NONE.
+            assert!(localmoco_model_metrics(
+                qwen35.as_ptr(),
+                &raw mut ram_mb,
+                &raw mut latency_ms,
+                &raw mut quality,
+                &raw mut speed,
+                &raw mut source,
+                &raw mut label_ptr,
+            ));
+            assert_eq!(ram_mb, 640);
+            assert_eq!(latency_ms, 185);
+            assert_eq!(source, METRIC_SOURCE_NONE);
+            assert!(label_ptr.is_null());
+
+            // Unknown model returns false.
+            assert!(!localmoco_model_metrics(
+                unknown.as_ptr(),
+                &raw mut ram_mb,
+                &raw mut latency_ms,
+                &raw mut quality,
+                &raw mut speed,
+                &raw mut source,
+                &raw mut label_ptr,
+            ));
         }
     }
 }

@@ -113,8 +113,8 @@ final class DictationCoordinator {
         idleUnloadTask?.cancel()
         idleUnloadTask = nil
         cancelDictation(rearmIdleUnload: false)
-        let runner = llamaCleanupRunner
-        Task { await runner.unload() }
+        // Signal any running llama-server child synchronously before applicationWillTerminate returns.
+        llamaCleanupRunner.terminateSynchronously()
         hotkeyMonitor.stop()
         appState.isHotkeyActive = false
     }

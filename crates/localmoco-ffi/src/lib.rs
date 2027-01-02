@@ -15,7 +15,8 @@ use localmoco_core::{
     MetricSource, ModelInstallStatus, ModelStore, PrivacyPolicy, RuleBasedCleanupEngine,
     SilenceTimeoutTurnDetector, TranscriptChunk, TranscriptionEngine, TurnDecision,
     build_cleanup_prompt_for_model, build_llama_completion_payload, check_language_compatibility,
-    find_model, merge_vocabulary_hints, sanitize_llm_cleanup_output, should_use_cleanup_fast_path,
+    decode_sentencepiece_pieces, find_model, merge_chunk_transcripts, merge_vocabulary_hints,
+    sanitize_llm_cleanup_output, should_use_cleanup_fast_path,
 };
 
 #[cfg(test)]
@@ -1413,6 +1414,97 @@ pub unsafe extern "C" fn localmoco_build_llama_completion_request(
     .unwrap_or(false)
 }
 
+/// Decodes raw `SentencePiece` token pieces (e.g. from Parakeet-Redux TDT) into normalized
+/// UTF-8 text while stripping special control tokens (`<|...|>` / `<unk>` / `<pad>`).
+///
+/// # Safety
+/// When `count > 0`, `pieces` must point to an array of `count` valid NUL-terminated C strings
+/// (or null elements, which are skipped). `out_text`, when non-null, must be a valid writable
+/// pointer; any non-null string written to it must be freed with [`localmoco_string_free`].
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn localmoco_decode_sentencepiece_pieces(
+    pieces: *const *const c_char,
+    count: usize,
+    out_text: *mut *mut c_char,
+) -> bool {
+    catch_unwind(AssertUnwindSafe(|| {
+        if !out_text.is_null() {
+            // SAFETY: Caller guarantees `out_text` is writable when non-null.
+            unsafe {
+                *out_text = ptr::null_mut();
+            }
+        }
+        if count > 0 && pieces.is_null() {
+            return false;
+        }
+
+        let mut collected = Vec::with_capacity(count);
+        if count > 0 {
+            // SAFETY: Caller guarantees `pieces` points to `count` readable pointers.
+            let slice = unsafe { std::slice::from_raw_parts(pieces, count) };
+            for &ptr_item in slice {
+                if let Some(piece) = unsafe { c_str_to_string(ptr_item) } {
+                    collected.push(piece);
+                }
+            }
+        }
+
+        let decoded = decode_sentencepiece_pieces(&collected);
+        // SAFETY: `out_text` is null-checked inside `write_owned_c_string`.
+        unsafe {
+            write_owned_c_string(out_text, &decoded);
+        }
+        true
+    }))
+    .unwrap_or(false)
+}
+
+/// Stitches transcripts produced from overlapping audio chunks by deduplicating boundary words.
+///
+/// # Safety
+/// When `count > 0`, `chunks` must point to an array of `count` valid NUL-terminated C strings
+/// (or null elements, which are skipped). `out_text`, when non-null, must be a valid writable
+/// pointer; any non-null string written to it must be freed with [`localmoco_string_free`].
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn localmoco_merge_chunk_transcripts(
+    chunks: *const *const c_char,
+    count: usize,
+    out_text: *mut *mut c_char,
+) -> bool {
+    catch_unwind(AssertUnwindSafe(|| {
+        if !out_text.is_null() {
+            // SAFETY: Caller guarantees `out_text` is writable when non-null.
+            unsafe {
+                *out_text = ptr::null_mut();
+            }
+        }
+        if count > 0 && chunks.is_null() {
+            return false;
+        }
+
+        let mut collected = Vec::with_capacity(count);
+        if count > 0 {
+            // SAFETY: Caller guarantees `chunks` points to `count` readable pointers.
+            let slice = unsafe { std::slice::from_raw_parts(chunks, count) };
+            for &ptr_item in slice {
+                if let Some(chunk) = unsafe { c_str_to_string(ptr_item) } {
+                    collected.push(chunk);
+                }
+            }
+        }
+
+        let merged = merge_chunk_transcripts(&collected);
+        // SAFETY: `out_text` is null-checked inside `write_owned_c_string`.
+        unsafe {
+            write_owned_c_string(out_text, &merged);
+        }
+        true
+    }))
+    .unwrap_or(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2017,6 +2109,44 @@ mod tests {
             assert!(body.contains("\"n_predict\":128"));
             assert!(body.contains("<|end_of_text|>"));
             localmoco_string_free(json_ptr);
+        }
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn c_abi_decodes_sentencepiece_and_merges_chunks() {
+        let p0 = CString::new("<|startoftranscript|>").expect("p0");
+        let p1 = CString::new("▁Hello").expect("p1");
+        let p2 = CString::new("▁world").expect("p2");
+        let pieces = [p0.as_ptr(), p1.as_ptr(), p2.as_ptr()];
+        let mut decoded_ptr: *mut c_char = ptr::null_mut();
+
+        let c0 = CString::new("We shipped Parakeet locally").expect("c0");
+        let c1 = CString::new("Parakeet locally on macOS.").expect("c1");
+        let chunks = [c0.as_ptr(), c1.as_ptr()];
+        let mut merged_ptr: *mut c_char = ptr::null_mut();
+
+        unsafe {
+            assert!(localmoco_decode_sentencepiece_pieces(
+                pieces.as_ptr(),
+                pieces.len(),
+                &raw mut decoded_ptr,
+            ));
+            assert!(!decoded_ptr.is_null());
+            assert_eq!(CStr::from_ptr(decoded_ptr).to_string_lossy(), "Hello world");
+            localmoco_string_free(decoded_ptr);
+
+            assert!(localmoco_merge_chunk_transcripts(
+                chunks.as_ptr(),
+                chunks.len(),
+                &raw mut merged_ptr,
+            ));
+            assert!(!merged_ptr.is_null());
+            assert_eq!(
+                CStr::from_ptr(merged_ptr).to_string_lossy(),
+                "We shipped Parakeet locally on macOS."
+            );
+            localmoco_string_free(merged_ptr);
         }
     }
 }

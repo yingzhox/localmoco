@@ -464,6 +464,52 @@ enum LocalmocoCore {
         guard ok, let jsonPtr else { return nil }
         return String(cString: jsonPtr)
     }
+
+    /// Decodes raw SentencePiece token pieces into normalized transcript text via Rust core.
+    static func decodeSentencePiecePieces(_ pieces: [String]) -> String {
+        guard !pieces.isEmpty else { return "" }
+        let cStrings: [UnsafeMutablePointer<CChar>?] = pieces.map { strdup($0) }
+        defer {
+            for ptr in cStrings where ptr != nil {
+                free(ptr)
+            }
+        }
+        let constPtrs: [UnsafePointer<CChar>?] = cStrings.map { $0.map { UnsafePointer($0) } }
+        var outPtr: UnsafeMutablePointer<CChar>?
+        let ok = constPtrs.withUnsafeBufferPointer { buf in
+            localmoco_decode_sentencepiece_pieces(buf.baseAddress, buf.count, &outPtr)
+        }
+        defer {
+            if let outPtr {
+                localmoco_string_free(outPtr)
+            }
+        }
+        guard ok, let outPtr else { return "" }
+        return String(cString: outPtr)
+    }
+
+    /// Stitches overlapping chunk transcripts into one deduplicated string via Rust core.
+    static func mergeChunkTranscripts(_ chunks: [String]) -> String {
+        guard !chunks.isEmpty else { return "" }
+        let cStrings: [UnsafeMutablePointer<CChar>?] = chunks.map { strdup($0) }
+        defer {
+            for ptr in cStrings where ptr != nil {
+                free(ptr)
+            }
+        }
+        let constPtrs: [UnsafePointer<CChar>?] = cStrings.map { $0.map { UnsafePointer($0) } }
+        var outPtr: UnsafeMutablePointer<CChar>?
+        let ok = constPtrs.withUnsafeBufferPointer { buf in
+            localmoco_merge_chunk_transcripts(buf.baseAddress, buf.count, &outPtr)
+        }
+        defer {
+            if let outPtr {
+                localmoco_string_free(outPtr)
+            }
+        }
+        guard ok, let outPtr else { return "" }
+        return String(cString: outPtr)
+    }
 }
 
 /// Thread-safe RAII actor wrapping an opaque Rust `LocalmocoSessionHandle`.

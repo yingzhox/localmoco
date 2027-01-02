@@ -23,6 +23,7 @@ final class DictationCoordinator {
     let permissions: PermissionsManager
     private let coreSession = LocalmocoCoreSession()
     private let llamaCleanupRunner = LocalLlamaCleanupRunner()
+    private let parakeetRunner = LocalParakeetCoreMLRunner()
     private let speechEngine = AppleOnDeviceSpeechEngine()
     #if compiler(>=6.2)
     private let modernSpeechStorage: AnyObject? = {
@@ -43,6 +44,7 @@ final class DictationCoordinator {
     private var activeCaptureGeneration: UInt64?
     private var activeSpeechGeneration: UInt64?
     private var activeSpeechUsesModernAnalyzer: Bool = false
+    private var activeSessionUsesParakeetCoreML: Bool = false
     private var activeSessionID: UInt64 = 0
     private var elapsedTimerTask: Task<Void, Never>?
     private var sessionTask: Task<Void, Never>?
@@ -116,6 +118,8 @@ final class DictationCoordinator {
         cancelDictation(rearmIdleUnload: false)
         // Signal any running llama-server child synchronously before applicationWillTerminate returns.
         llamaCleanupRunner.terminateSynchronously()
+        let parakeetRunner = self.parakeetRunner
+        Task { await parakeetRunner.unload() }
         hotkeyMonitor.stop()
         appState.isHotkeyActive = false
     }
@@ -147,6 +151,7 @@ final class DictationCoordinator {
         cancelModernSpeech()
         activeSpeechGeneration = nil
         activeSpeechUsesModernAnalyzer = false
+        activeSessionUsesParakeetCoreML = false
         activeIsBlocked = false
         activeSessionID &+= 1
         let currentSessionID = activeSessionID
@@ -159,7 +164,12 @@ final class DictationCoordinator {
         audioCapture.onSamples16k = nil
         var retainSamples16k = true
         if customBackend == nil {
-            if let modernGen = startModernSpeechIfReady(languageMode: languageMode) {
+            if appState.selectedAsrModelID == LocalParakeetCoreMLRunner.modelID,
+               LocalParakeetCoreMLRunner.isInstalledOnDisk()
+            {
+                activeSessionUsesParakeetCoreML = true
+                retainSamples16k = true
+            } else if let modernGen = startModernSpeechIfReady(languageMode: languageMode) {
                 activeSpeechGeneration = modernGen
                 activeSpeechUsesModernAnalyzer = true
                 #if compiler(>=6.2)
@@ -206,7 +216,7 @@ final class DictationCoordinator {
         }
         showHUD(autoDismiss: nil)
 
-        if customBackend == nil && activeSpeechGeneration == nil {
+        if customBackend == nil && activeSpeechGeneration == nil && !activeSessionUsesParakeetCoreML {
             let coreSession = self.coreSession
             let clearVoice = appState.clearVoiceEnabled
             let neuralVad = appState.neuralVadEnabled
@@ -253,8 +263,10 @@ final class DictationCoordinator {
         )
         let speechGen = activeSpeechGeneration
         let usedModernSpeech = activeSpeechUsesModernAnalyzer
+        let usedParakeetCoreML = activeSessionUsesParakeetCoreML
         activeSpeechGeneration = nil
         activeSpeechUsesModernAnalyzer = false
+        activeSessionUsesParakeetCoreML = false
         activeContext = nil
         activeIsBlocked = false
         appState.liveAmplitude = 0.0
@@ -265,7 +277,7 @@ final class DictationCoordinator {
             cancelModernSpeech()
             let coreSession = self.coreSession
             var cleanupTask: Task<Void, Never>?
-            if customBackend == nil && speechGen == nil {
+            if customBackend == nil && speechGen == nil && !usedParakeetCoreML {
                 cleanupTask = Task {
                     _ = await previousStartTask?.value
                     await coreSession.cancel()
@@ -289,6 +301,7 @@ final class DictationCoordinator {
         let finishStarted = Date()
         let coreSession = self.coreSession
         let llamaRunner = self.llamaCleanupRunner
+        let parakeetRunner = self.parakeetRunner
         let speechEngine = self.speechEngine
         #if compiler(>=6.2)
         let modernStorage = self.modernSpeechStorage
@@ -302,9 +315,29 @@ final class DictationCoordinator {
             let result: DictationResult?
             if let backendOverride {
                 result = await backendOverride.transcribeAndClean(samples16k: samples, context: context)
-            } else if let speechGen {
+            } else if usedParakeetCoreML || speechGen != nil {
                 let speechOut: SpeechRecognitionOutput?
-                if usedModernSpeech {
+                if usedParakeetCoreML {
+                    if let parakeetOut = await parakeetRunner.transcribe(samples16k: samples) {
+                        speechOut = SpeechRecognitionOutput(
+                            text: parakeetOut.text,
+                            confidence: parakeetOut.confidence,
+                            isFinal: true
+                        )
+                    } else if !Task.isCancelled,
+                              let fallbackGen = await MainActor.run(body: { [weak self] in
+                                  self?.startBufferedLegacyFallbackIfActive(
+                                      sessionID: currentSessionID,
+                                      samples16k: samples,
+                                      languageMode: languageMode
+                                  )
+                              })
+                    {
+                        speechOut = await speechEngine.finish(generation: fallbackGen, timeoutMs: 800)
+                    } else {
+                        speechOut = nil
+                    }
+                } else if let speechGen, usedModernSpeech {
                     var modernOut: SpeechRecognitionOutput?
                     #if compiler(>=6.2)
                     if #available(macOS 26.0, *), let modern = modernStorage as? AppleSpeechAnalyzerEngine {
@@ -326,8 +359,10 @@ final class DictationCoordinator {
                     } else {
                         speechOut = nil
                     }
-                } else {
+                } else if let speechGen {
                     speechOut = await speechEngine.finish(generation: speechGen)
+                } else {
+                    speechOut = nil
                 }
 
                 if let speechOut {
@@ -414,6 +449,7 @@ final class DictationCoordinator {
         let keepWarm = appState.keepCleanupWarm
         let coreSession = self.coreSession
         let llamaRunner = self.llamaCleanupRunner
+        let parakeetRunner = self.parakeetRunner
         idleUnloadTask = Task {
             if let prerequisite {
                 _ = await prerequisite.value
@@ -424,12 +460,14 @@ final class DictationCoordinator {
             guard !Task.isCancelled else { return }
             _ = await coreSession.unloadIdle()
             await llamaRunner.unload()
+            await parakeetRunner.unload()
         }
     }
 
     private func cancelDictation(rearmIdleUnload: Bool = true) {
         guard activeCaptureGeneration != nil
             || activeSpeechGeneration != nil
+            || activeSessionUsesParakeetCoreML
             || sessionTask != nil
             || appState.hudState != .idle
         else {
@@ -439,6 +477,7 @@ final class DictationCoordinator {
         activeCaptureGeneration = nil
         activeSpeechGeneration = nil
         activeSpeechUsesModernAnalyzer = false
+        activeSessionUsesParakeetCoreML = false
         activeIsBlocked = false
         audioCapture.onAudioBuffer = nil
         audioCapture.onSamples16k = nil

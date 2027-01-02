@@ -4,6 +4,7 @@
 //! to drive audio ingestion, streaming ASR, local/hybrid text cleanup, and
 //! privacy-aware context policies.
 
+pub mod asr;
 pub mod audio;
 pub mod cleanup;
 pub mod config;
@@ -15,6 +16,10 @@ pub mod models;
 pub mod pipeline;
 pub mod wav;
 
+pub use asr::{
+    AudioChunk, PARAKEET_CHUNK_OVERLAP_SAMPLES, PARAKEET_WINDOW_SAMPLES,
+    decode_sentencepiece_pieces, is_special_asr_token, merge_chunk_transcripts, plan_audio_chunks,
+};
 pub use audio::{
     AudioEnhancer, AudioFormat, AudioFrame, EnergyVad, FrameChunker, MAX_TURN_WINDOW_SAMPLES,
     PassthroughEnhancer, SilenceTimeoutTurnDetector, TurnDecision, TurnDetector,

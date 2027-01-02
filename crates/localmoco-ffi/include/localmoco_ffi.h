@@ -283,6 +283,24 @@ bool localmoco_build_llama_completion_request(
     char **out_json_body
 );
 
+/* Decodes raw SentencePiece token pieces (e.g. from Parakeet-Redux TDT) into normalized
+ * UTF-8 text while stripping special control tokens.
+ * `*out_text` is an owned UTF-8 string that must be freed with `localmoco_string_free`. */
+bool localmoco_decode_sentencepiece_pieces(
+    const char *const *pieces,
+    size_t count,
+    char **out_text
+);
+
+/* Stitches transcripts produced from overlapping audio chunks by removing duplicated
+ * boundary words.
+ * `*out_text` is an owned UTF-8 string that must be freed with `localmoco_string_free`. */
+bool localmoco_merge_chunk_transcripts(
+    const char *const *chunks,
+    size_t count,
+    char **out_text
+);
+
 #ifdef __cplusplus
 }
 #endif

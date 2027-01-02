@@ -222,9 +222,11 @@ bool localmoco_build_cleanup_prompt(
     char **out_rendered_prompt
 );
 
-/* Strips leaked `<think>...</think>` blocks and outer whitespace from a local LLM response.
- * Returns true and writes `*out_cleaned` (must be freed) when non-empty; returns false when
- * null or empty after sanitization so callers can fall back to deterministic rules. */
+/* Strips only a recognized leading `<think>...</think>` reasoning envelope and outer whitespace
+ * from a local LLM response, preserving any later literal `<think>` markup verbatim.
+ * Returns true and writes `*out_cleaned` (must be freed) when non-empty; returns false (with
+ * `*out_cleaned = NULL`) when input is null, empty after sanitization, or begins with an
+ * unclosed leading `<think>` envelope so callers can fall back to deterministic rules. */
 bool localmoco_sanitize_llm_output(
     const char *raw_output,
     char **out_cleaned

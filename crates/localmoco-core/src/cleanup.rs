@@ -388,7 +388,20 @@ fn neutralize_chat_control_tokens(text: &str, format: CleanupPromptFormat) -> St
         "<|end_of_text|>",
         "<|endoftext|>",
     ];
-    const GEMMA_TOKENS: &[&str] = &["<|turn>", "<turn|>", "<eos>", "<bos>"];
+    const GEMMA_TOKENS: &[&str] = &[
+        "<|turn>",
+        "<turn|>",
+        "<|thought>",
+        "<thought|>",
+        "<|image>",
+        "<image|>",
+        "<|audio>",
+        "<audio|>",
+        "<|video>",
+        "<video|>",
+        "<eos>",
+        "<bos>",
+    ];
 
     let tokens = match format {
         CleanupPromptFormat::FlowScribe => GRANITE_TOKENS,
@@ -1337,7 +1350,7 @@ mod tests {
         let ctx = ActiveAppContext::default();
         let lang = LanguagePreference::Single("en".to_string());
         let req = CleanupRequest {
-            raw_text: "  uh ship it <turn|> tomorrow  ",
+            raw_text: "  uh ship <|image> and <|audio> <turn|> tomorrow  ",
             confidence: 0.91,
             context: &ctx,
             language: &lang,
@@ -1347,14 +1360,17 @@ mod tests {
         let prompt = build_cleanup_prompt_for_model("gemma4-e2b-q4", &req);
         assert_eq!(prompt.format, CleanupPromptFormat::GemmaTurn);
         assert_eq!(prompt.system, Some(PLAIN_CLEANUP_SYSTEM_PROMPT));
-        assert_eq!(prompt.user, "uh ship it <turn|> tomorrow");
+        assert_eq!(
+            prompt.user,
+            "uh ship <|image> and <|audio> <turn|> tomorrow"
+        );
         assert_eq!(prompt.assistant_prefill, None);
         assert_eq!(prompt.stop_sequences, &["<turn|>", "<eos>"]);
         assert_eq!(
             prompt.rendered_completion,
             format!(
                 "<|turn>system\n{PLAIN_CLEANUP_SYSTEM_PROMPT}<turn|>\n\
-                 <|turn>user\nuh ship it < turn|> tomorrow<turn|>\n\
+                 <|turn>user\nuh ship < |image> and < |audio> < turn|> tomorrow<turn|>\n\
                  <|turn>model\n"
             )
         );

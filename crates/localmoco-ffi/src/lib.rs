@@ -1126,10 +1126,12 @@ pub unsafe extern "C" fn localmoco_build_cleanup_prompt(
     .unwrap_or(false)
 }
 
-/// Strips leaked `<think>...</think>` blocks and outer whitespace from a local LLM response.
+/// Strips only a recognized leading `<think>...</think>` reasoning envelope and outer whitespace
+/// from a local LLM response, preserving any later literal `<think>` markup verbatim.
 ///
 /// Returns `true` and writes an owned UTF-8 string to `*out_cleaned` when non-empty; returns
-/// `false` and sets `*out_cleaned = NULL` if null or empty after sanitization.
+/// `false` and sets `*out_cleaned = NULL` if null, empty after sanitization, or starting with
+/// an unclosed leading `<think>` envelope.
 ///
 /// # Safety
 /// `raw_output` must be null or a valid NUL-terminated C string.

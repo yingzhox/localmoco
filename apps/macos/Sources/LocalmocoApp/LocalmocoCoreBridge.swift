@@ -95,9 +95,16 @@ enum LocalmocoCore {
         }
     }
 
-    struct ModelStoreError: LocalizedError, Sendable {
-        let message: String
-        var errorDescription: String? { message }
+    enum ModelStoreError: LocalizedError, Sendable {
+        case checksumMismatch(String)
+        case localFailure(String)
+
+        var errorDescription: String? {
+            switch self {
+            case let .checksumMismatch(message), let .localFailure(message):
+                message
+            }
+        }
     }
 
     static func installModelFile(
@@ -123,7 +130,10 @@ enum LocalmocoCore {
         }
         if !ok {
             let msg = errorPtr.map { String(cString: $0) } ?? "Failed to install model \(modelID)"
-            throw ModelStoreError(message: msg)
+            if msg.localizedCaseInsensitiveContains("checksum mismatch") {
+                throw ModelStoreError.checksumMismatch(msg)
+            }
+            throw ModelStoreError.localFailure(msg)
         }
     }
 
@@ -146,7 +156,7 @@ enum LocalmocoCore {
         }
         if !ok {
             let msg = errorPtr.map { String(cString: $0) } ?? "Failed to remove model \(modelID)"
-            throw ModelStoreError(message: msg)
+            throw ModelStoreError.localFailure(msg)
         }
         return removed
     }
@@ -164,7 +174,7 @@ enum LocalmocoCore {
         }
         if !ok {
             let msg = errorPtr.map { String(cString: $0) } ?? "Failed to inspect model cache"
-            throw ModelStoreError(message: msg)
+            throw ModelStoreError.localFailure(msg)
         }
         return total
     }

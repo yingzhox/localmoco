@@ -297,7 +297,7 @@ const BUILTIN_MODELS: &[ModelDescriptor] = &[
         typical_latency_ms: 1,
         license: "MIT/Apache-2.0",
         download_url: Some(
-            "https://github.com/Rikorose/DeepFilterNet/raw/main/models/DeepFilterNet3_onnx.tar.gz",
+            "https://github.com/Rikorose/DeepFilterNet/raw/7b14b895fe7fc42cab72b4a4c1e49c982bd6404b/models/DeepFilterNet3_onnx.tar.gz",
         ),
         mirror_enabled: true,
         sha256: Some("c94d91f70911001c946e0fabb4aa9adc37045f45a03b56008cb0c8244cb63616"),
@@ -663,7 +663,7 @@ const BUILTIN_MODELS: &[ModelDescriptor] = &[
         typical_latency_ms: 97,
         license: "Apache-2.0",
         download_url: Some(
-            "https://huggingface.co/Abdullahu5mani/FlowScribe-350M-GGUF/resolve/main/flowscribe-350m-Q4_K_M.gguf",
+            "https://huggingface.co/Abdullahu5mani/FlowScribe-350M-GGUF/resolve/d14ea8b0b9a26705b83357052b39e1218b9ddd59/flowscribe-350m-Q4_K_M.gguf",
         ),
         mirror_enabled: true,
         sha256: Some("ba8248deeeb2b0947e8099020e6e2912aab8ecc04405166b81da103030c05447"),
@@ -691,7 +691,7 @@ const BUILTIN_MODELS: &[ModelDescriptor] = &[
         typical_latency_ms: 69,
         license: "Apache-2.0",
         download_url: Some(
-            "https://huggingface.co/spokenly/cleanup-1-gguf/resolve/main/cleanup-1-q8_0.gguf",
+            "https://huggingface.co/spokenly/cleanup-1-gguf/resolve/79936c95e5c0ea9162ae7a435e64cb3127020e36/cleanup-1-q8_0.gguf",
         ),
         mirror_enabled: true,
         sha256: Some("66509e0fe1578d2ac4b0773c79a6c83e8d6f218618dfe11e4532beacd999b6e8"),
@@ -718,7 +718,7 @@ const BUILTIN_MODELS: &[ModelDescriptor] = &[
         typical_latency_ms: 81,
         license: "Apache-2.0",
         download_url: Some(
-            "https://huggingface.co/ghostwriter-app/openvoice-cleanup/resolve/main/qwen3-0.6b-cleanup-q8_0.gguf",
+            "https://huggingface.co/ghostwriter-app/openvoice-cleanup/resolve/a9b68aee8f530015c4b4d46a5192f74b5b0253c1/qwen3-0.6b-cleanup-q8_0.gguf",
         ),
         mirror_enabled: true,
         sha256: Some("504ce613a032aa46bfb8bcad9db216c985212cebab942a8010b303d41d0d559a"),
@@ -744,7 +744,7 @@ const BUILTIN_MODELS: &[ModelDescriptor] = &[
         typical_latency_ms: 68,
         license: "Apache-2.0 (S1-mini)",
         download_url: Some(
-            "https://huggingface.co/superwhisper/s1-mini-GGUF/resolve/main/s1-mini-q4_k_m.gguf",
+            "https://huggingface.co/superwhisper/s1-mini-GGUF/resolve/34add00a48a2e5d24e5a4ee5405a99620a3a240c/s1-mini-q4_k_m.gguf",
         ),
         mirror_enabled: true,
         sha256: Some("3b41ebe2502cbd03e811d5d16b022f5ab551eda58d62597d152f89535003c634"),
@@ -772,7 +772,7 @@ const BUILTIN_MODELS: &[ModelDescriptor] = &[
         typical_latency_ms: 63,
         license: "Apache-2.0",
         download_url: Some(
-            "https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q4_K_M.gguf",
+            "https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/50968a4468ef4233ed78cd7c3de230dd1d61a56b/Qwen3-0.6B-Q4_K_M.gguf",
         ),
         mirror_enabled: true,
         sha256: Some("ac2d97712095a558e31573f62f466a3f9d93990898b0ec79d7c974c1780d524a"),
@@ -800,7 +800,7 @@ const BUILTIN_MODELS: &[ModelDescriptor] = &[
         typical_latency_ms: 100,
         license: "LFM Open License",
         download_url: Some(
-            "https://huggingface.co/LiquidAI/LFM2-700M-GGUF/resolve/main/LFM2-700M-Q4_K_M.gguf",
+            "https://huggingface.co/LiquidAI/LFM2-700M-GGUF/resolve/fd39e80d7a5ac61494ffff577e61bbbfddbd0d02/LFM2-700M-Q4_K_M.gguf",
         ),
         mirror_enabled: false,
         sha256: Some("684e8406dc13321452b3f6aeca432776e2a6a7e1ad6c23f7887b8fe3efbe2efa"),

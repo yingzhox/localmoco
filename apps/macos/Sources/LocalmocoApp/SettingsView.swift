@@ -455,58 +455,63 @@ struct SettingsView: View {
                     }
 
                     HStack(spacing: 10) {
-                        Button {
-                            selectedID?.wrappedValue = model.id
-                        } label: {
-                            HStack(spacing: 12) {
-                                VStack(alignment: .leading, spacing: 3) {
-                                    HStack(spacing: 8) {
-                                        Text(model.name)
-                                            .font(.system(size: 13, weight: .medium))
-                                            .foregroundStyle(palette.textPrimary)
-                                        Text(model.languageTag.rawValue)
+                        let rowSummary = HStack(spacing: 12) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(spacing: 8) {
+                                    Text(model.name)
+                                        .font(.system(size: 13, weight: .medium))
+                                        .foregroundStyle(palette.textPrimary)
+                                    Text(model.languageTag.rawValue)
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(badgeColor(for: verdict, palette: palette))
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                    if model.id == "apple-speech-analyzer" {
+                                        Text(appState.speechAnalyzerAvailable ? "Ready (macOS 26)" : "Fallback (SFSpeech)")
                                             .font(.system(size: 11))
-                                            .foregroundStyle(badgeColor(for: verdict, palette: palette))
+                                            .foregroundStyle(appState.speechAnalyzerAvailable ? palette.statusVerified : palette.statusWarning)
                                             .padding(.horizontal, 6)
                                             .padding(.vertical, 2)
-                                            .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
-                                        if model.id == "apple-speech-analyzer" {
-                                            Text(appState.speechAnalyzerAvailable ? "Ready (macOS 26)" : "Fallback (SFSpeech)")
-                                                .font(.system(size: 11))
-                                                .foregroundStyle(appState.speechAnalyzerAvailable ? palette.statusVerified : palette.statusWarning)
-                                                .padding(.horizontal, 6)
-                                                .padding(.vertical, 2)
-                                                .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
-                                        } else if let cacheStatus = modelCache.statuses[model.id] {
-                                            Text(cacheStatus.displayLabel)
-                                                .font(.system(size: 11))
-                                                .foregroundStyle(cacheStatusColor(for: cacheStatus, palette: palette))
-                                                .padding(.horizontal, 6)
-                                                .padding(.vertical, 2)
-                                                .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
-                                        }
-                                    }
-                                    if let metrics = model.metrics {
-                                        modelMetricsStrip(model: model, metrics: metrics, palette: palette)
-                                    }
-                                    Text(model.summaryLine)
-                                        .font(.system(size: 11))
-                                        .foregroundStyle(palette.textMuted)
-                                    if case let .limited(reason) = verdict {
-                                        Text("Limited: \(reason)")
-                                            .font(.system(size: 11.5))
-                                            .foregroundStyle(palette.statusWarning)
-                                    } else if case let .incompatible(reason) = verdict {
-                                        Text("Incompatible: \(reason)")
-                                            .font(.system(size: 11.5))
-                                            .foregroundStyle(palette.statusError)
+                                            .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                    } else if let cacheStatus = modelCache.statuses[model.id] {
+                                        Text(cacheStatus.displayLabel)
+                                            .font(.system(size: 11))
+                                            .foregroundStyle(cacheStatusColor(for: cacheStatus, palette: palette))
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
                                     }
                                 }
-                                Spacer()
+                                if let metrics = model.metrics {
+                                    modelMetricsStrip(model: model, metrics: metrics, palette: palette)
+                                }
+                                Text(model.summaryLine)
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(palette.textMuted)
+                                if case let .limited(reason) = verdict {
+                                    Text("Limited: \(reason)")
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(palette.statusWarning)
+                                } else if case let .incompatible(reason) = verdict {
+                                    Text("Incompatible: \(reason)")
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(palette.statusError)
+                                }
                             }
-                            .contentShape(Rectangle())
+                            Spacer()
                         }
-                        .buttonStyle(.plain)
+
+                        if let selectedID {
+                            Button {
+                                selectedID.wrappedValue = model.id
+                            } label: {
+                                rowSummary.contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        } else {
+                            rowSummary
+                        }
 
                         if modelCache.verifyingModelIDs.contains(model.id) {
                             Text("Verifying…")

@@ -143,10 +143,15 @@ final class ModelCacheManager {
                 lastFailure = nil
                 break
             } catch {
-                // If the mirror served a stale/corrupted artifact, fall through to the next URL
-                // (e.g. pinned upstream) instead of aborting before trying upstream.
                 verifyingModelIDs.remove(modelID)
                 lastFailure = error
+                // Only fall back to the next candidate URL on a checksum mismatch (e.g. stale
+                // mirror). Local cache I/O or permission errors would fail identically for every
+                // URL, so surface them immediately without re-downloading.
+                if case .checksumMismatch = error as? LocalmocoCore.ModelStoreError {
+                    continue
+                }
+                break
             }
         }
 

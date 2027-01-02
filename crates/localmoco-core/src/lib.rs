@@ -17,8 +17,9 @@ pub mod pipeline;
 pub mod wav;
 
 pub use asr::{
-    AudioChunk, PARAKEET_CHUNK_OVERLAP_SAMPLES, PARAKEET_WINDOW_SAMPLES,
-    decode_sentencepiece_pieces, is_special_asr_token, merge_chunk_transcripts, plan_audio_chunks,
+    AudioChunk, BoundedChunkTranscript, PARAKEET_CHUNK_OVERLAP_SAMPLES, PARAKEET_WINDOW_SAMPLES,
+    decode_sentencepiece_pieces, is_special_asr_token, merge_bounded_chunk_transcripts,
+    merge_chunk_transcripts, plan_audio_chunks,
 };
 pub use audio::{
     AudioEnhancer, AudioFormat, AudioFrame, EnergyVad, FrameChunker, MAX_TURN_WINDOW_SAMPLES,

@@ -103,23 +103,46 @@ pub fn decode_sentencepiece_pieces<S: AsRef<str>>(pieces: &[S]) -> String {
     collapse_whitespace(&raw)
 }
 
+/// Transcript of a single audio chunk annotated with how many leading/trailing words were
+/// emitted inside the shared overlap intervals with the preceding and following chunks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoundedChunkTranscript {
+    pub text: String,
+    /// Number of leading words in `text` whose audio fell inside the overlap with the prior chunk.
+    pub head_overlap_words: usize,
+    /// Number of trailing words in `text` whose audio fell inside the overlap with the next chunk.
+    pub tail_overlap_words: usize,
+}
+
 /// Stitches transcripts produced from overlapping audio chunks by removing duplicated
-/// boundary words (case- and edge-punctuation-insensitive) between adjacent chunks.
+/// boundary words strictly within the shared audio overlap interval of each adjacent pair.
+///
+/// When the shared interval is silent (`prev.tail_overlap_words == 0` or
+/// `next.head_overlap_words == 0`), no words are deduplicated so intentionally repeated phrases
+/// separated by silence are preserved verbatim.
 #[must_use]
-pub fn merge_chunk_transcripts<S: AsRef<str>>(chunks: &[S]) -> String {
+pub fn merge_bounded_chunk_transcripts(chunks: &[BoundedChunkTranscript]) -> String {
     let mut merged_words: Vec<String> = Vec::new();
+    let mut prev_tail_overlap = 0usize;
 
     for chunk in chunks {
-        let next_words: Vec<&str> = chunk.as_ref().split_whitespace().collect();
+        let next_words: Vec<&str> = chunk.text.split_whitespace().collect();
         if next_words.is_empty() {
+            prev_tail_overlap = 0;
             continue;
         }
         if merged_words.is_empty() {
             merged_words.extend(next_words.into_iter().map(str::to_string));
+            prev_tail_overlap = chunk.tail_overlap_words.min(merged_words.len());
             continue;
         }
 
-        let max_overlap = merged_words.len().min(next_words.len()).min(8);
+        let max_overlap = merged_words
+            .len()
+            .min(next_words.len())
+            .min(prev_tail_overlap)
+            .min(chunk.head_overlap_words)
+            .min(8);
         let mut overlap = 0usize;
         for k in (1..=max_overlap).rev() {
             let suffix = &merged_words[merged_words.len() - k..];
@@ -135,9 +158,29 @@ pub fn merge_chunk_transcripts<S: AsRef<str>>(chunks: &[S]) -> String {
         }
 
         merged_words.extend(next_words[overlap..].iter().map(|w| (*w).to_string()));
+        prev_tail_overlap = chunk.tail_overlap_words.min(next_words.len());
     }
 
     merged_words.join(" ")
+}
+
+/// Stitches transcripts produced from overlapping audio chunks by removing duplicated
+/// boundary words (case- and edge-punctuation-insensitive) between adjacent chunks.
+#[must_use]
+pub fn merge_chunk_transcripts<S: AsRef<str>>(chunks: &[S]) -> String {
+    let bounded: Vec<BoundedChunkTranscript> = chunks
+        .iter()
+        .map(|chunk| {
+            let text = chunk.as_ref().to_string();
+            let word_count = text.split_whitespace().count();
+            BoundedChunkTranscript {
+                text,
+                head_overlap_words: word_count,
+                tail_overlap_words: word_count,
+            }
+        })
+        .collect();
+    merge_bounded_chunk_transcripts(&bounded)
 }
 
 fn normalized_overlap_word(word: &str) -> String {
@@ -239,6 +282,43 @@ mod tests {
         assert_eq!(
             merge_chunk_transcripts(&disjoint),
             "First sentence. Second sentence."
+        );
+    }
+
+    #[test]
+    fn merge_bounded_chunk_transcripts_preserves_repeated_phrases_across_silent_overlap() {
+        let silent_overlap_chunks = [
+            BoundedChunkTranscript {
+                text: "Send the report now.".to_string(),
+                head_overlap_words: 0,
+                tail_overlap_words: 0, // Silence during trailing 1.5s overlap
+            },
+            BoundedChunkTranscript {
+                text: "Send the report now.".to_string(),
+                head_overlap_words: 0, // Silence during leading 1.5s overlap
+                tail_overlap_words: 0,
+            },
+        ];
+        assert_eq!(
+            merge_bounded_chunk_transcripts(&silent_overlap_chunks),
+            "Send the report now. Send the report now."
+        );
+
+        let overlapping_speech_chunks = [
+            BoundedChunkTranscript {
+                text: "Ship before Friday afternoon".to_string(),
+                head_overlap_words: 0,
+                tail_overlap_words: 2, // "Friday afternoon" fell in overlap
+            },
+            BoundedChunkTranscript {
+                text: "Friday afternoon and test it.".to_string(),
+                head_overlap_words: 2, // "Friday afternoon" fell in overlap
+                tail_overlap_words: 0,
+            },
+        ];
+        assert_eq!(
+            merge_bounded_chunk_transcripts(&overlapping_speech_chunks),
+            "Ship before Friday afternoon and test it."
         );
     }
 }

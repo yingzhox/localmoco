@@ -16,8 +16,18 @@ import Foundation
 /// - Releases all 4 `MLModel` instances on `unload()` so idle RAM returns below 40 MB.
 actor LocalParakeetCoreMLRunner {
     static let modelID = "parakeet-redux-coreml"
+    /// Parakeet-Redux's ternary LUT2 encoder requires CoreML ops introduced in macOS 15.
+    nonisolated static let isSupportedOS: Bool = {
+        if #available(macOS 15.0, *) {
+            return true
+        }
+        return false
+    }()
+
     private static let windowSamples = 240_000 // 15.0 s @ 16 kHz
     private static let chunkOverlapSamples = 24_000 // 1.5 s overlap for >15 s audio
+    private static let encoderFrameStrideSamples = 1_280 // 80 ms per encoder frame (8x @ 10 ms hop)
+    private static let overlapAlignmentMarginSamples = 3_840 // 240 ms TDT emission jitter margin
     private static let encoderHiddenDim = 1024
     private static let decoderLayers = 2
     private static let decoderHiddenDim = 640
@@ -74,30 +84,35 @@ actor LocalParakeetCoreMLRunner {
     private var loaded: LoadedPipeline?
     private var pendingLoad: PendingLoad?
 
-    /// Returns `true` when the verified `parakeet-redux-coreml` archive is present on disk
-    /// (O(1) `stat()` check so push-to-talk start never blocks on SHA-256 hashing).
+    /// Returns `true` when this macOS version supports Parakeet-Redux CoreML (macOS 15+) and
+    /// the verified archive is present on disk (O(1) `stat()` check so push-to-talk start never
+    /// blocks on SHA-256 hashing).
     nonisolated static func isInstalledOnDisk(
         cacheDir: String = LocalmocoCore.defaultModelCacheDirectory
     ) -> Bool {
+        guard Self.isSupportedOS else { return false }
         let archivePath = Self.archiveURL(cacheDir: cacheDir).path
         var isDir: ObjCBool = false
         return FileManager.default.fileExists(atPath: archivePath, isDirectory: &isDir) && !isDir.boolValue
     }
 
     /// Transcribes a 16 kHz mono float32 audio buffer using the locally cached
-    /// `parakeet-redux-coreml` CoreML bundle, returning `nil` if the model is missing,
-    /// corrupted, cancelled, or fails inference so callers can fall back cleanly.
+    /// `parakeet-redux-coreml` CoreML bundle, returning `nil` if unsupported, missing,
+    /// corrupted, cancelled, or inference fails so callers can fall back cleanly.
+    ///
+    /// Executes actor-isolated in the caller's structured task so:
+    /// 1. Synchronous `MLModel.prediction` calls on shared models are strictly serialized.
+    /// 2. Session cancellation (`sessionTask.cancel()`) propagates immediately into every
+    ///    `Task.isCancelled` check inside the decoder loop.
     func transcribe(
         samples16k: [Float],
         cacheDir: String = LocalmocoCore.defaultModelCacheDirectory
     ) async -> TranscriptionOutput? {
-        guard !samples16k.isEmpty, !Task.isCancelled else { return nil }
+        guard Self.isSupportedOS, !samples16k.isEmpty, !Task.isCancelled else { return nil }
         guard let pipeline = await ensureLoaded(cacheDir: cacheDir) else { return nil }
         guard !Task.isCancelled else { return nil }
 
-        return await Task.detached(priority: .userInitiated) {
-            Self.runInference(pipeline: pipeline, samples: samples16k)
-        }.value
+        return Self.runInference(pipeline: pipeline, samples: samples16k)
     }
 
     /// Releases all loaded CoreML models and cancels any in-flight cold load.
@@ -168,7 +183,7 @@ actor LocalParakeetCoreMLRunner {
     }
 
     private nonisolated static func verifyUnpackAndLoad(cacheDir: String) -> LoadedPipeline? {
-        guard !Task.isCancelled else { return nil }
+        guard Self.isSupportedOS, !Task.isCancelled else { return nil }
         guard case .installed = LocalmocoCore.modelCacheStatus(modelID: Self.modelID, cacheDir: cacheDir) else {
             return nil
         }
@@ -180,14 +195,51 @@ actor LocalParakeetCoreMLRunner {
             return nil
         }
 
-        guard let modelDir = Self.ensureUnpackedBundle(
+        // First try reusing a valid extracted tree; if loading vocabulary or any CoreML model
+        // fails (e.g. partial/damaged file inside `unpacked/`), invalidate and re-extract once
+        // from the SHA-256 verified archive.
+        guard let firstBundle = Self.ensureUnpackedBundle(
             archiveURL: archiveURL,
-            expectedSHA256: expectedSHA
+            expectedSHA256: expectedSHA,
+            forceReextract: false
         ) else {
             return nil
         }
         guard !Task.isCancelled else { return nil }
 
+        if let pipeline = Self.loadPipeline(
+            from: firstBundle.directory,
+            archivePath: archiveURL.path,
+            fingerprint: fingerprint
+        ) {
+            return pipeline
+        }
+
+        guard firstBundle.wasReused, !Task.isCancelled else {
+            return nil
+        }
+
+        guard let rebuiltBundle = Self.ensureUnpackedBundle(
+            archiveURL: archiveURL,
+            expectedSHA256: expectedSHA,
+            forceReextract: true
+        ) else {
+            return nil
+        }
+        guard !Task.isCancelled else { return nil }
+
+        return Self.loadPipeline(
+            from: rebuiltBundle.directory,
+            archivePath: archiveURL.path,
+            fingerprint: fingerprint
+        )
+    }
+
+    private nonisolated static func loadPipeline(
+        from modelDir: URL,
+        archivePath: String,
+        fingerprint: FileFingerprint
+    ) -> LoadedPipeline? {
         guard let vocab = Self.loadVocabulary(from: modelDir), !vocab.isEmpty else {
             return nil
         }
@@ -216,7 +268,7 @@ actor LocalParakeetCoreMLRunner {
                 configuration: config
             )
             return LoadedPipeline(
-                archivePath: archiveURL.path,
+                archivePath: archivePath,
                 fingerprint: fingerprint,
                 preprocessor: preprocessor,
                 encoder: encoder,
@@ -232,18 +284,20 @@ actor LocalParakeetCoreMLRunner {
 
     private nonisolated static func ensureUnpackedBundle(
         archiveURL: URL,
-        expectedSHA256: String
-    ) -> URL? {
+        expectedSHA256: String,
+        forceReextract: Bool
+    ) -> (directory: URL, wasReused: Bool)? {
         let modelRoot = archiveURL.deletingLastPathComponent()
         let unpackedDir = modelRoot.appendingPathComponent("unpacked", isDirectory: true)
         let stampURL = unpackedDir.appendingPathComponent(Self.verifiedStampFilename, isDirectory: false)
 
-        if let existingStamp = try? String(contentsOf: stampURL, encoding: .utf8)
+        if !forceReextract,
+           let existingStamp = try? String(contentsOf: stampURL, encoding: .utf8)
             .trimmingCharacters(in: .whitespacesAndNewlines),
            existingStamp == expectedSHA256,
            Self.hasRequiredArtifacts(in: unpackedDir)
         {
-            return unpackedDir
+            return (unpackedDir, true)
         }
 
         // Validate every tar entry before extracting to prevent Zip-Slip / symlink escapes.
@@ -296,7 +350,7 @@ actor LocalParakeetCoreMLRunner {
                 try fm.removeItem(at: unpackedDir)
             }
             try fm.moveItem(at: payloadDir, to: unpackedDir)
-            return unpackedDir
+            return (unpackedDir, false)
         } catch {
             return nil
         }
@@ -428,28 +482,45 @@ actor LocalParakeetCoreMLRunner {
         let ranges = Self.planChunks(sampleCount: samples.count)
         guard !ranges.isEmpty else { return nil }
 
-        var chunkTranscripts: [String] = []
+        var boundedChunks: [LocalmocoCore.BoundedChunkTranscript] = []
         var probSum: Double = 0
         var probCount: Int = 0
 
-        for range in ranges {
+        for (index, range) in ranges.enumerated() {
             guard !Task.isCancelled else { return nil }
             let slice = Array(samples[range])
-            guard let decoded = Self.decodeWindow(pipeline: pipeline, samples: slice) else {
+            let leadingOverlapSamples = index > 0
+                ? max(0, ranges[index - 1].upperBound - range.lowerBound)
+                : 0
+            let trailingOverlapSamples = index + 1 < ranges.count
+                ? max(0, range.upperBound - ranges[index + 1].lowerBound)
+                : 0
+            guard let decoded = Self.decodeWindow(
+                pipeline: pipeline,
+                samples: slice,
+                leadingOverlapSamples: leadingOverlapSamples,
+                trailingOverlapSamples: trailingOverlapSamples
+            ) else {
                 return nil
             }
             if !decoded.text.isEmpty {
-                chunkTranscripts.append(decoded.text)
+                boundedChunks.append(
+                    LocalmocoCore.BoundedChunkTranscript(
+                        text: decoded.text,
+                        headOverlapWords: decoded.headOverlapWords,
+                        tailOverlapWords: decoded.tailOverlapWords
+                    )
+                )
             }
             probSum += decoded.probSum
             probCount += decoded.probCount
         }
 
         let merged: String
-        if chunkTranscripts.count <= 1 {
-            merged = chunkTranscripts.first ?? ""
+        if boundedChunks.count <= 1 {
+            merged = boundedChunks.first?.text ?? ""
         } else {
-            merged = LocalmocoCore.mergeChunkTranscripts(chunkTranscripts)
+            merged = LocalmocoCore.mergeBoundedChunkTranscripts(boundedChunks)
         }
 
         let avgConfidence: Float
@@ -482,8 +553,10 @@ actor LocalParakeetCoreMLRunner {
 
     private nonisolated static func decodeWindow(
         pipeline: LoadedPipeline,
-        samples: [Float]
-    ) -> (text: String, probSum: Double, probCount: Int)? {
+        samples: [Float],
+        leadingOverlapSamples: Int,
+        trailingOverlapSamples: Int
+    ) -> (text: String, headOverlapWords: Int, tailOverlapWords: Int, probSum: Double, probCount: Int)? {
         do {
             let audioSignal = try MLMultiArray(
                 shape: [1, NSNumber(value: Self.windowSamples)],
@@ -533,7 +606,7 @@ actor LocalParakeetCoreMLRunner {
                 return nil
             }
             let encLen = Int(encLengthArr.dataPointer.assumingMemoryBound(to: Int32.self)[0])
-            guard encLen > 0 else { return ("", 0, 0) }
+            guard encLen > 0 else { return ("", 0, 0, 0, 0) }
 
             var hState = try MLMultiArray(
                 shape: [
@@ -587,6 +660,7 @@ actor LocalParakeetCoreMLRunner {
             let encStride2 = encTensor.strides[2].intValue
 
             var pieces: [String] = []
+            var pieceFrames: [Int] = []
             var probSum: Double = 0
             var probCount = 0
             var t = 0
@@ -622,6 +696,7 @@ actor LocalParakeetCoreMLRunner {
 
                     if let piece = pipeline.vocab[Int(tok)] {
                         pieces.append(piece)
+                        pieceFrames.append(t)
                     }
                     if let probArr = jOut.featureValue(for: "token_prob")?.multiArrayValue {
                         let prob = Double(probArr.dataPointer.assumingMemoryBound(to: Float.self)[0])
@@ -665,7 +740,36 @@ actor LocalParakeetCoreMLRunner {
             }
 
             let text = LocalmocoCore.decodeSentencePiecePieces(pieces)
-            return (text, probSum, probCount)
+            let headCutoffSamples = leadingOverlapSamples > 0
+                ? leadingOverlapSamples + Self.overlapAlignmentMarginSamples
+                : -1
+            let tailStartSamples = trailingOverlapSamples > 0
+                ? max(0, copyCount - trailingOverlapSamples - Self.overlapAlignmentMarginSamples)
+                : Int.max
+
+            var headPieces: [String] = []
+            var tailPieces: [String] = []
+            for (idx, piece) in pieces.enumerated() {
+                let samplePos = pieceFrames[idx] * Self.encoderFrameStrideSamples
+                if headCutoffSamples >= 0 && samplePos <= headCutoffSamples {
+                    headPieces.append(piece)
+                }
+                if samplePos >= tailStartSamples {
+                    tailPieces.append(piece)
+                }
+            }
+            let headOverlapWords = headPieces.isEmpty
+                ? 0
+                : LocalmocoCore.decodeSentencePiecePieces(headPieces)
+                    .split(whereSeparator: \.isWhitespace)
+                    .count
+            let tailOverlapWords = tailPieces.isEmpty
+                ? 0
+                : LocalmocoCore.decodeSentencePiecePieces(tailPieces)
+                    .split(whereSeparator: \.isWhitespace)
+                    .count
+
+            return (text, headOverlapWords, tailOverlapWords, probSum, probCount)
         } catch {
             return nil
         }

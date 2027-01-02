@@ -9,14 +9,15 @@ use std::path::PathBuf;
 use std::ptr;
 
 use localmoco_core::{
-    ActiveAppContext, AudioFormat, AudioFrame, AudioFrontendConfig, CleanupEngine,
-    CleanupPromptFormat, CleanupRequest, CleanupRoute, CompatibilityStatus, CoreError,
-    DictationSession, EnergyVad, FrameChunker, HybridCleanupEngine, LanguagePreference,
+    ActiveAppContext, AudioFormat, AudioFrame, AudioFrontendConfig, BoundedChunkTranscript,
+    CleanupEngine, CleanupPromptFormat, CleanupRequest, CleanupRoute, CompatibilityStatus,
+    CoreError, DictationSession, EnergyVad, FrameChunker, HybridCleanupEngine, LanguagePreference,
     MetricSource, ModelInstallStatus, ModelStore, PrivacyPolicy, RuleBasedCleanupEngine,
     SilenceTimeoutTurnDetector, TranscriptChunk, TranscriptionEngine, TurnDecision,
     build_cleanup_prompt_for_model, build_llama_completion_payload, check_language_compatibility,
-    decode_sentencepiece_pieces, find_model, merge_chunk_transcripts, merge_vocabulary_hints,
-    sanitize_llm_cleanup_output, should_use_cleanup_fast_path,
+    decode_sentencepiece_pieces, find_model, merge_bounded_chunk_transcripts,
+    merge_chunk_transcripts, merge_vocabulary_hints, sanitize_llm_cleanup_output,
+    should_use_cleanup_fast_path,
 };
 
 #[cfg(test)]
@@ -1505,6 +1506,64 @@ pub unsafe extern "C" fn localmoco_merge_chunk_transcripts(
     .unwrap_or(false)
 }
 
+/// Stitches transcripts produced from overlapping audio chunks, restricting boundary
+/// deduplication strictly to the leading/trailing word counts emitted inside the shared
+/// audio overlap interval.
+///
+/// # Safety
+/// When `count > 0`, `chunks`, `head_overlap_words`, and `tail_overlap_words` must each point
+/// to arrays of `count` valid elements (`chunks` entries may be null and are skipped).
+/// `out_text`, when non-null, must be a valid writable pointer; any non-null string written
+/// to it must be freed with [`localmoco_string_free`].
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn localmoco_merge_bounded_chunk_transcripts(
+    chunks: *const *const c_char,
+    head_overlap_words: *const usize,
+    tail_overlap_words: *const usize,
+    count: usize,
+    out_text: *mut *mut c_char,
+) -> bool {
+    catch_unwind(AssertUnwindSafe(|| {
+        if !out_text.is_null() {
+            // SAFETY: Caller guarantees `out_text` is writable when non-null.
+            unsafe {
+                *out_text = ptr::null_mut();
+            }
+        }
+        if count > 0
+            && (chunks.is_null() || head_overlap_words.is_null() || tail_overlap_words.is_null())
+        {
+            return false;
+        }
+
+        let mut collected = Vec::with_capacity(count);
+        if count > 0 {
+            // SAFETY: Caller guarantees each slice has `count` readable elements.
+            let chunk_slice = unsafe { std::slice::from_raw_parts(chunks, count) };
+            let head_slice = unsafe { std::slice::from_raw_parts(head_overlap_words, count) };
+            let tail_slice = unsafe { std::slice::from_raw_parts(tail_overlap_words, count) };
+            for i in 0..count {
+                if let Some(text) = unsafe { c_str_to_string(chunk_slice[i]) } {
+                    collected.push(BoundedChunkTranscript {
+                        text,
+                        head_overlap_words: head_slice[i],
+                        tail_overlap_words: tail_slice[i],
+                    });
+                }
+            }
+        }
+
+        let merged = merge_bounded_chunk_transcripts(&collected);
+        // SAFETY: `out_text` is null-checked inside `write_owned_c_string`.
+        unsafe {
+            write_owned_c_string(out_text, &merged);
+        }
+        true
+    }))
+    .unwrap_or(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2147,6 +2206,25 @@ mod tests {
                 "We shipped Parakeet locally on macOS."
             );
             localmoco_string_free(merged_ptr);
+
+            let r0 = CString::new("Check the logs.").expect("r0");
+            let r1 = CString::new("Check the logs.").expect("r1");
+            let repeated = [r0.as_ptr(), r1.as_ptr()];
+            let zero_overlap = [0usize, 0usize];
+            let mut bounded_ptr: *mut c_char = ptr::null_mut();
+            assert!(localmoco_merge_bounded_chunk_transcripts(
+                repeated.as_ptr(),
+                zero_overlap.as_ptr(),
+                zero_overlap.as_ptr(),
+                repeated.len(),
+                &raw mut bounded_ptr,
+            ));
+            assert!(!bounded_ptr.is_null());
+            assert_eq!(
+                CStr::from_ptr(bounded_ptr).to_string_lossy(),
+                "Check the logs. Check the logs."
+            );
+            localmoco_string_free(bounded_ptr);
         }
     }
 }

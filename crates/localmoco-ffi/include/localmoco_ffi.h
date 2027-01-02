@@ -301,6 +301,18 @@ bool localmoco_merge_chunk_transcripts(
     char **out_text
 );
 
+/* Stitches transcripts produced from overlapping audio chunks while restricting boundary
+ * deduplication strictly to the leading/trailing word counts emitted in the shared audio
+ * overlap interval.
+ * `*out_text` is an owned UTF-8 string that must be freed with `localmoco_string_free`. */
+bool localmoco_merge_bounded_chunk_transcripts(
+    const char *const *chunks,
+    const size_t *head_overlap_words,
+    const size_t *tail_overlap_words,
+    size_t count,
+    char **out_text
+);
+
 #ifdef __cplusplus
 }
 #endif

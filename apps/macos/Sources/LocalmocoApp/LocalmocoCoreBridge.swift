@@ -510,6 +510,48 @@ enum LocalmocoCore {
         guard ok, let outPtr else { return "" }
         return String(cString: outPtr)
     }
+
+    struct BoundedChunkTranscript: Sendable {
+        let text: String
+        let headOverlapWords: Int
+        let tailOverlapWords: Int
+    }
+
+    /// Stitches overlapping chunk transcripts while restricting deduplication strictly to words
+    /// emitted within each chunk's leading/trailing overlap audio interval.
+    static func mergeBoundedChunkTranscripts(_ chunks: [BoundedChunkTranscript]) -> String {
+        guard !chunks.isEmpty else { return "" }
+        let cStrings: [UnsafeMutablePointer<CChar>?] = chunks.map { strdup($0.text) }
+        defer {
+            for ptr in cStrings where ptr != nil {
+                free(ptr)
+            }
+        }
+        let constPtrs: [UnsafePointer<CChar>?] = cStrings.map { $0.map { UnsafePointer($0) } }
+        let heads: [Int] = chunks.map(\.headOverlapWords)
+        let tails: [Int] = chunks.map(\.tailOverlapWords)
+        var outPtr: UnsafeMutablePointer<CChar>?
+        let ok = constPtrs.withUnsafeBufferPointer { textBuf in
+            heads.withUnsafeBufferPointer { headBuf in
+                tails.withUnsafeBufferPointer { tailBuf in
+                    localmoco_merge_bounded_chunk_transcripts(
+                        textBuf.baseAddress,
+                        headBuf.baseAddress,
+                        tailBuf.baseAddress,
+                        textBuf.count,
+                        &outPtr
+                    )
+                }
+            }
+        }
+        defer {
+            if let outPtr {
+                localmoco_string_free(outPtr)
+            }
+        }
+        guard ok, let outPtr else { return "" }
+        return String(cString: outPtr)
+    }
 }
 
 /// Thread-safe RAII actor wrapping an opaque Rust `LocalmocoSessionHandle`.

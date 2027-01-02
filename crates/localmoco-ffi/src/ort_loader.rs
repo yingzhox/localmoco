@@ -112,8 +112,12 @@ unsafe extern "C" {
 
 #[cfg(unix)]
 const RTLD_NOW: c_int = 0x2;
-#[cfg(unix)]
+// macOS defines `RTLD_LOCAL = 0x4`, whereas Linux/glibc defines `RTLD_LOCAL = 0x0`
+// (`0x4` on glibc is `RTLD_NOLOAD`, which would reject unloaded libraries).
+#[cfg(target_os = "macos")]
 const RTLD_LOCAL: c_int = 0x4;
+#[cfg(all(unix, not(target_os = "macos")))]
+const RTLD_LOCAL: c_int = 0x0;
 
 struct OrtRuntime {
     get_error_message: GetErrorMessageFn,
@@ -483,6 +487,8 @@ fn candidate_library_paths() -> Vec<PathBuf> {
     {
         #[cfg(target_os = "macos")]
         {
+            // Signed Hardened Runtime `.app` bundles must load a same-team-signed runtime from
+            // `Contents/Frameworks/libonnxruntime.dylib` (checked before dev Homebrew paths).
             paths.push(dir.join("../Frameworks/libonnxruntime.dylib"));
             paths.push(dir.join("libonnxruntime.dylib"));
         }
@@ -494,6 +500,8 @@ fn candidate_library_paths() -> Vec<PathBuf> {
 
     #[cfg(target_os = "macos")]
     {
+        // Dev-build convenience paths; Hardened Runtime with library validation will safely
+        // reject unsigned third-party dylibs and fall back to deterministic Stage-0 engines.
         paths.push(PathBuf::from("/opt/homebrew/lib/libonnxruntime.dylib"));
         paths.push(PathBuf::from("/usr/local/lib/libonnxruntime.dylib"));
         paths.push(PathBuf::from("libonnxruntime.dylib"));

@@ -256,7 +256,6 @@ final class LocalmocoAppState {
             sizeLabel: "2.2 MB",
             runtimeLabel: "ONNX FP32",
             licenseLabel: "MIT",
-            isLiveRuntimeAvailable: true,
             latencyLabelOverride: "0.06 ms"
         ),
     ]
@@ -269,8 +268,7 @@ final class LocalmocoAppState {
             paramLabel: "8M",
             sizeLabel: "8.7 MB",
             runtimeLabel: "ONNX INT8",
-            licenseLabel: "BSD-2-Clause",
-            isLiveRuntimeAvailable: true
+            licenseLabel: "BSD-2-Clause"
         ),
     ]
 

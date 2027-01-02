@@ -569,13 +569,6 @@ struct SettingsView: View {
                                             .padding(.horizontal, 6)
                                             .padding(.vertical, 2)
                                             .background(Color.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
-                                    } else if (model.id == "silero-vad-v6" || model.id == "smart-turn-v3") && !appState.onnxRuntimeAvailable {
-                                        Text("Needs onnxruntime")
-                                            .font(.system(size: 11))
-                                            .foregroundStyle(palette.statusWarning)
-                                            .padding(.horizontal, 6)
-                                            .padding(.vertical, 2)
-                                            .background(Color.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
                                     } else if model.id == LocalParakeetCoreMLRunner.modelID && !LocalParakeetCoreMLRunner.isSupportedOS {
                                         Text("Requires macOS 15+")
                                             .font(.system(size: 11))

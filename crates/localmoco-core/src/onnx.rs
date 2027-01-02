@@ -168,6 +168,24 @@ impl WhisperMelExtractor {
             audio[offset..].copy_from_slice(samples_16k);
         }
 
+        // Standardize the padded 8 s waveform (zero mean, unit variance) to match Pipecat's
+        // `WhisperFeatureExtractor(do_normalize=True)` preprocessing for Smart Turn v3.2.
+        #[allow(clippy::cast_precision_loss)]
+        let inv_n = 1.0_f32 / (audio.len() as f32);
+        let mean = audio.iter().copied().sum::<f32>() * inv_n;
+        let var = audio
+            .iter()
+            .map(|&x| {
+                let d = x - mean;
+                d * d
+            })
+            .sum::<f32>()
+            * inv_n;
+        let inv_std = 1.0_f32 / (var + 1e-7_f32).sqrt();
+        for x in &mut audio {
+            *x = (*x - mean) * inv_std;
+        }
+
         let pad = WHISPER_N_FFT / 2; // 200 samples reflect padding on both ends
         let mut mel_spec = vec![0.0_f32; WHISPER_N_MELS * WHISPER_N_FRAMES];
         let mut frame = [0.0_f32; WHISPER_N_FFT];
@@ -352,6 +370,7 @@ pub struct SileroVadOnnx<S: OnnxSession> {
     remaining_hangover: usize,
     last_in_hangover: bool,
     last_probability: f32,
+    chunks_evaluated: u64,
     context: [f32; SILERO_CONTEXT_SAMPLES],
     state: [f32; SILERO_STATE_LEN],
     pending: Vec<f32>,
@@ -380,6 +399,7 @@ impl<S: OnnxSession> SileroVadOnnx<S> {
             remaining_hangover: 0,
             last_in_hangover: false,
             last_probability: 0.0,
+            chunks_evaluated: 0,
             context: [0.0; SILERO_CONTEXT_SAMPLES],
             state: [0.0; SILERO_STATE_LEN],
             pending: Vec::with_capacity(SILERO_CHUNK_SAMPLES * 2),
@@ -401,6 +421,7 @@ impl<S: OnnxSession> SileroVadOnnx<S> {
             remaining_hangover: 0,
             last_in_hangover: false,
             last_probability: 0.0,
+            chunks_evaluated: 0,
             context: [0.0; SILERO_CONTEXT_SAMPLES],
             state: [0.0; SILERO_STATE_LEN],
             pending: Vec::with_capacity(SILERO_CHUNK_SAMPLES * 2),
@@ -485,6 +506,58 @@ impl<S: OnnxSession> SileroVadOnnx<S> {
             .copy_from_slice(&chunk[SILERO_CHUNK_SAMPLES - SILERO_CONTEXT_SAMPLES..]);
         Ok(prob.clamp(0.0, 1.0))
     }
+    /// Classifies `frame`, propagating any lazy session load or ONNX inference error so callers
+    /// can fall back cleanly to a deterministic VAD without silently dropping speech.
+    pub fn classify_checked(&mut self, frame: &AudioFrame) -> Result<VadState, CoreError> {
+        if frame.samples.is_empty() {
+            self.last_in_hangover = false;
+            return Ok(VadState::Silence);
+        }
+
+        self.pending.extend_from_slice(&frame.samples);
+        let mut saw_chunk = false;
+        let mut max_prob = 0.0_f32;
+
+        while self.pending.len() >= SILERO_CHUNK_SAMPLES {
+            let mut chunk = [0.0_f32; SILERO_CHUNK_SAMPLES];
+            chunk.copy_from_slice(&self.pending[..SILERO_CHUNK_SAMPLES]);
+            self.pending.drain(..SILERO_CHUNK_SAMPLES);
+            saw_chunk = true;
+            let prob = self.infer_chunk(&chunk)?;
+            self.chunks_evaluated = self.chunks_evaluated.saturating_add(1);
+            if prob > max_prob {
+                max_prob = prob;
+            }
+        }
+
+        // Before the first 512-sample chunk has been evaluated (e.g. initial 30 ms / 480-sample
+        // frame), pass the audio through as hangover speech so the start of an utterance is never
+        // clipped while buffering the first Silero window.
+        if !saw_chunk && self.chunks_evaluated == 0 {
+            self.last_in_hangover = true;
+            return Ok(VadState::Speech);
+        }
+
+        let prob = if saw_chunk {
+            self.last_probability = max_prob;
+            max_prob
+        } else {
+            self.last_probability
+        };
+
+        if prob >= self.threshold {
+            self.remaining_hangover = self.hangover_frames;
+            self.last_in_hangover = false;
+            Ok(VadState::Speech)
+        } else if self.remaining_hangover > 0 {
+            self.remaining_hangover -= 1;
+            self.last_in_hangover = true;
+            Ok(VadState::Speech)
+        } else {
+            self.last_in_hangover = false;
+            Ok(VadState::Silence)
+        }
+    }
 }
 
 fn silero_threshold_from_sensitivity(sensitivity: f32) -> f32 {
@@ -510,46 +583,8 @@ impl<S: OnnxSession> VadEngine for SileroVadOnnx<S> {
     }
 
     fn classify(&mut self, frame: &AudioFrame) -> VadState {
-        if frame.samples.is_empty() {
-            self.last_in_hangover = false;
-            return VadState::Silence;
-        }
-
-        self.pending.extend_from_slice(&frame.samples);
-        let mut saw_chunk = false;
-        let mut max_prob = 0.0_f32;
-
-        while self.pending.len() >= SILERO_CHUNK_SAMPLES {
-            let mut chunk = [0.0_f32; SILERO_CHUNK_SAMPLES];
-            chunk.copy_from_slice(&self.pending[..SILERO_CHUNK_SAMPLES]);
-            self.pending.drain(..SILERO_CHUNK_SAMPLES);
-            saw_chunk = true;
-            if let Ok(prob) = self.infer_chunk(&chunk) {
-                if prob > max_prob {
-                    max_prob = prob;
-                }
-            } else {
-                // On inference failure, preserve silence state safely rather than crashing.
-                self.last_in_hangover = false;
-                return VadState::Silence;
-            }
-        }
-
-        let prob = if saw_chunk {
-            self.last_probability = max_prob;
-            max_prob
-        } else {
-            self.last_probability
-        };
-
-        if prob >= self.threshold {
-            self.remaining_hangover = self.hangover_frames;
-            self.last_in_hangover = false;
-            VadState::Speech
-        } else if self.remaining_hangover > 0 {
-            self.remaining_hangover -= 1;
-            self.last_in_hangover = true;
-            VadState::Speech
+        if let Ok(state) = self.classify_checked(frame) {
+            state
         } else {
             self.last_in_hangover = false;
             VadState::Silence
@@ -560,6 +595,7 @@ impl<S: OnnxSession> VadEngine for SileroVadOnnx<S> {
         self.remaining_hangover = 0;
         self.last_in_hangover = false;
         self.last_probability = 0.0;
+        self.chunks_evaluated = 0;
         self.context.fill(0.0);
         self.state.fill(0.0);
         self.pending.clear();
@@ -694,16 +730,17 @@ impl<S: OnnxSession> TurnDetector for SmartTurnOnnx<S> {
             },
         )];
         let outputs = self.ensure_session()?.run(&inputs, &["logits"])?;
-        let logit = outputs
+        // The pinned `smart-turn-v3.2-cpu.onnx` graph already applies sigmoid internally, so its
+        // `logits` output tensor is directly the completion probability in `[0.0, 1.0]`.
+        let prob = outputs
             .first()
             .and_then(OnnxValue::as_f32_slice)
             .and_then(|s| s.first().copied())
             .filter(|v| v.is_finite())
             .ok_or_else(|| {
-                CoreError::EngineFailure("Smart Turn returned invalid logit".to_string())
-            })?;
-
-        let prob = (1.0 / (1.0 + (-logit).exp())).clamp(0.0, 1.0);
+                CoreError::EngineFailure("Smart Turn returned invalid probability".to_string())
+            })?
+            .clamp(0.0, 1.0);
         if prob >= self.probability_threshold {
             Ok(TurnDecision::Complete {
                 completion_probability: prob,
@@ -807,12 +844,14 @@ mod tests {
         };
         let mut vad = SileroVadOnnx::new(mock, 0.5);
 
-        // Two 30 ms frames (480 samples each = 960 samples) trigger 1 Silero 512-sample chunk.
+        // Two 30 ms frames (480 samples each = 960 samples): frame 1 passes through as hangover
+        // speech so initial PCM is never clipped before the first 512-sample Silero window runs.
         let frame = AudioFrame {
             samples: vec![0.1; 480],
             sample_rate_hz: STAGE0_SAMPLE_RATE_HZ,
         };
-        assert_eq!(vad.classify(&frame), VadState::Silence); // buffered 480 < 512
+        assert_eq!(vad.classify(&frame), VadState::Speech);
+        assert!(vad.in_hangover());
         assert_eq!(vad.classify(&frame), VadState::Speech); // 960 -> runs chunk 1 (0.92)
         assert!(!vad.in_hangover());
 
@@ -831,7 +870,7 @@ mod tests {
         let mut detector = SmartTurnOnnx::lazy(
             move || {
                 Ok(MockSmartTurnSession {
-                    logit: 2.2, // sigmoid(2.2) ≈ 0.90
+                    logit: 0.88, // post-sigmoid probability directly from smart-turn-v3.2-cpu.onnx
                     seen_shapes: Arc::clone(&seen_clone),
                 })
             },
@@ -853,8 +892,26 @@ mod tests {
 
         assert!(detector.is_loaded());
         assert!(decision.is_complete());
-        assert!(decision.completion_probability() > 0.85);
+        assert!((decision.completion_probability() - 0.88).abs() < 1e-5);
         assert_eq!(seen.lock().expect("lock").as_slice(), &[vec![1, 80, 800]]);
+
+        // Verify an incomplete probability (0.12) stays Incomplete without double-sigmoid.
+        let mut incomplete = SmartTurnOnnx::new(
+            MockSmartTurnSession {
+                logit: 0.12,
+                seen_shapes: Arc::clone(&seen),
+            },
+            1_500,
+        );
+        let inc_decision = incomplete
+            .evaluate(&TurnEvaluationInput {
+                recent_audio: &audio,
+                trailing_silence_ms: 350,
+                speech_duration_ms: 800,
+            })
+            .expect("evaluate incomplete");
+        assert!(!inc_decision.is_complete());
+        assert!((inc_decision.completion_probability() - 0.12).abs() < 1e-5);
 
         detector.unload();
         assert!(!detector.is_loaded());

@@ -97,42 +97,95 @@ impl TranscriptionEngine for BufferingStubAsr {
 #[derive(Debug)]
 enum FfiVad {
     Energy(EnergyVad),
-    Silero(Box<SileroVadOnnx<ort_loader::DynamicOrtSession>>),
+    Silero {
+        onnx: Box<SileroVadOnnx<ort_loader::DynamicOrtSession>>,
+        fallback: EnergyVad,
+        failed: bool,
+    },
 }
 
 impl VadEngine for FfiVad {
     fn warmup(&mut self) -> Result<(), CoreError> {
         match self {
             Self::Energy(v) => v.warmup(),
-            Self::Silero(v) => v.warmup(),
+            Self::Silero { onnx, failed, .. } => {
+                if *failed {
+                    return Ok(());
+                }
+                if onnx.warmup().is_err() {
+                    *failed = true;
+                }
+                Ok(())
+            }
         }
     }
 
     fn unload(&mut self) {
         match self {
             Self::Energy(v) => v.unload(),
-            Self::Silero(v) => v.unload(),
+            Self::Silero {
+                onnx,
+                fallback,
+                failed,
+            } => {
+                onnx.unload();
+                fallback.unload();
+                *failed = false;
+            }
         }
     }
 
     fn in_hangover(&self) -> bool {
         match self {
             Self::Energy(v) => v.in_hangover(),
-            Self::Silero(v) => v.in_hangover(),
+            Self::Silero {
+                onnx,
+                fallback,
+                failed,
+            } => {
+                if *failed {
+                    fallback.in_hangover()
+                } else {
+                    onnx.in_hangover()
+                }
+            }
         }
     }
 
     fn classify(&mut self, frame: &AudioFrame) -> VadState {
         match self {
             Self::Energy(v) => v.classify(frame),
-            Self::Silero(v) => v.classify(frame),
+            Self::Silero {
+                onnx,
+                fallback,
+                failed,
+            } => {
+                if *failed {
+                    return fallback.classify(frame);
+                }
+                if let Ok(state) = onnx.classify_checked(frame) {
+                    state
+                } else {
+                    *failed = true;
+                    fallback.reset();
+                    fallback.classify(frame)
+                }
+            }
         }
     }
 
     fn reset(&mut self) {
         match self {
             Self::Energy(v) => v.reset(),
-            Self::Silero(v) => v.reset(),
+            Self::Silero {
+                onnx,
+                fallback,
+                failed,
+            } => {
+                onnx.reset();
+                fallback.reset();
+                *failed = false;
+            }
         }
     }
 }
@@ -140,63 +193,146 @@ impl VadEngine for FfiVad {
 #[derive(Debug)]
 enum FfiTurnDetector {
     Silence(SilenceTimeoutTurnDetector),
-    SmartTurn(Box<SmartTurnOnnx<ort_loader::DynamicOrtSession>>),
+    SmartTurn {
+        onnx: Box<SmartTurnOnnx<ort_loader::DynamicOrtSession>>,
+        fallback: SilenceTimeoutTurnDetector,
+        failed: bool,
+    },
 }
 
 impl TurnDetector for FfiTurnDetector {
     fn id(&self) -> &'static str {
         match self {
             Self::Silence(d) => d.id(),
-            Self::SmartTurn(d) => d.id(),
+            Self::SmartTurn {
+                onnx,
+                fallback,
+                failed,
+            } => {
+                if *failed {
+                    fallback.id()
+                } else {
+                    onnx.id()
+                }
+            }
         }
     }
 
     fn warmup(&mut self) -> Result<(), CoreError> {
         match self {
             Self::Silence(d) => d.warmup(),
-            Self::SmartTurn(d) => d.warmup(),
+            Self::SmartTurn { onnx, failed, .. } => {
+                if *failed {
+                    return Ok(());
+                }
+                if onnx.warmup().is_err() {
+                    *failed = true;
+                }
+                Ok(())
+            }
         }
     }
 
     fn unload(&mut self) {
         match self {
             Self::Silence(d) => d.unload(),
-            Self::SmartTurn(d) => d.unload(),
+            Self::SmartTurn {
+                onnx,
+                fallback,
+                failed,
+            } => {
+                onnx.unload();
+                fallback.unload();
+                *failed = false;
+            }
         }
     }
 
     fn needs_audio_window(&self) -> bool {
         match self {
             Self::Silence(d) => d.needs_audio_window(),
-            Self::SmartTurn(d) => d.needs_audio_window(),
+            Self::SmartTurn {
+                onnx,
+                fallback,
+                failed,
+            } => {
+                if *failed {
+                    fallback.needs_audio_window()
+                } else {
+                    onnx.needs_audio_window()
+                }
+            }
         }
     }
 
     fn min_pause_ms(&self) -> u64 {
         match self {
             Self::Silence(d) => d.min_pause_ms(),
-            Self::SmartTurn(d) => d.min_pause_ms(),
+            Self::SmartTurn {
+                onnx,
+                fallback,
+                failed,
+            } => {
+                if *failed {
+                    fallback.min_pause_ms()
+                } else {
+                    onnx.min_pause_ms()
+                }
+            }
         }
     }
 
     fn eval_interval_ms(&self) -> u64 {
         match self {
             Self::Silence(d) => d.eval_interval_ms(),
-            Self::SmartTurn(d) => d.eval_interval_ms(),
+            Self::SmartTurn {
+                onnx,
+                fallback,
+                failed,
+            } => {
+                if *failed {
+                    fallback.eval_interval_ms()
+                } else {
+                    onnx.eval_interval_ms()
+                }
+            }
         }
     }
 
     fn evaluate(&mut self, input: &TurnEvaluationInput<'_>) -> Result<TurnDecision, CoreError> {
         match self {
             Self::Silence(d) => d.evaluate(input),
-            Self::SmartTurn(d) => d.evaluate(input),
+            Self::SmartTurn {
+                onnx,
+                fallback,
+                failed,
+            } => {
+                if *failed {
+                    return fallback.evaluate(input);
+                }
+                if let Ok(decision) = onnx.evaluate(input) {
+                    Ok(decision)
+                } else {
+                    *failed = true;
+                    fallback.reset();
+                    fallback.evaluate(input)
+                }
+            }
         }
     }
 
     fn reset(&mut self) {
         match self {
             Self::Silence(d) => d.reset(),
-            Self::SmartTurn(d) => d.reset(),
+            Self::SmartTurn {
+                onnx,
+                fallback,
+                failed,
+            } => {
+                onnx.reset();
+                fallback.reset();
+                *failed = false;
+            }
         }
     }
 }
@@ -503,12 +639,14 @@ pub unsafe extern "C" fn localmoco_session_configure_frontend_v2(
         };
 
         if let Some(model_path) = installed_silero {
-            state
-                .session
-                .set_vad(FfiVad::Silero(Box::new(SileroVadOnnx::lazy(
+            state.session.set_vad(FfiVad::Silero {
+                onnx: Box::new(SileroVadOnnx::lazy(
                     move || ort_loader::DynamicOrtSession::from_file(&model_path, 2),
                     clamped_sensitivity,
-                ))));
+                )),
+                fallback: EnergyVad::new(clamped_sensitivity, 6),
+                failed: false,
+            });
         } else {
             state
                 .session
@@ -528,12 +666,17 @@ pub unsafe extern "C" fn localmoco_session_configure_frontend_v2(
         };
 
         if let Some(model_path) = installed_smart_turn {
-            state
-                .session
-                .set_turn_detector(FfiTurnDetector::SmartTurn(Box::new(SmartTurnOnnx::lazy(
+            state.session.set_turn_detector(FfiTurnDetector::SmartTurn {
+                onnx: Box::new(SmartTurnOnnx::lazy(
                     move || ort_loader::DynamicOrtSession::from_file(&model_path, 2),
                     silence_timeout_ms,
-                ))));
+                )),
+                fallback: SilenceTimeoutTurnDetector::new(
+                    silence_timeout_ms,
+                    SilenceTimeoutTurnDetector::DEFAULT_MIN_SPEECH_MS,
+                ),
+                failed: false,
+            });
         } else {
             state.session.set_turn_detector(FfiTurnDetector::Silence(
                 SilenceTimeoutTurnDetector::new(
@@ -2487,5 +2630,40 @@ mod tests {
         }
         // Calling `localmoco_onnx_runtime_available` must never panic regardless of host setup.
         let _ = localmoco_onnx_runtime_available();
+    }
+
+    #[test]
+    fn ffi_onnx_wrappers_fall_back_to_deterministic_engines_on_lazy_error() {
+        let mut vad = FfiVad::Silero {
+            onnx: Box::new(SileroVadOnnx::lazy(
+                || Err(CoreError::EngineFailure("missing onnx".to_string())),
+                0.75,
+            )),
+            fallback: EnergyVad::new(0.75, 6),
+            failed: false,
+        };
+        let loud = AudioFrame {
+            samples: vec![0.25; 512],
+            sample_rate_hz: default_sample_rate_hz(),
+        };
+        // Lazy ONNX error must fall back to EnergyVad and detect speech rather than silencing it.
+        assert_eq!(vad.classify(&loud), VadState::Speech);
+
+        let mut turn = FfiTurnDetector::SmartTurn {
+            onnx: Box::new(SmartTurnOnnx::lazy(
+                || Err(CoreError::EngineFailure("missing onnx".to_string())),
+                800,
+            )),
+            fallback: SilenceTimeoutTurnDetector::new(800, 250),
+            failed: false,
+        };
+        let decision = turn
+            .evaluate(&TurnEvaluationInput {
+                recent_audio: &loud,
+                trailing_silence_ms: 900,
+                speech_duration_ms: 500,
+            })
+            .expect("fallback turn detector must succeed");
+        assert!(decision.is_complete());
     }
 }

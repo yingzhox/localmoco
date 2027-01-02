@@ -1475,7 +1475,7 @@ mod tests {
                     "model `{}` cannot enable mirror without download_url",
                     model.id
                 );
-                assert!(model.download_urls().is_empty());
+                assert_eq!(model.download_urls(), Vec::<String>::new());
             }
         }
         assert!(pinned_count >= 10);
@@ -1495,6 +1495,6 @@ mod tests {
         assert!(lfm2.download_urls()[0].starts_with("https://huggingface.co/LiquidAI/"));
 
         let rules = find_model("rules-only").expect("rules exists");
-        assert!(rules.download_urls().is_empty());
+        assert_eq!(rules.download_urls(), Vec::<String>::new());
     }
 }

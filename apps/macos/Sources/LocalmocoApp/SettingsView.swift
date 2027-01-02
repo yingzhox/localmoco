@@ -398,6 +398,13 @@ struct SettingsView: View {
                 palette: palette
             )
 
+            modelList(
+                title: "Audio Frontend (Stage-0)",
+                models: appState.enhancerModels + appState.vadModels + appState.turnModels,
+                selectedID: nil,
+                palette: palette
+            )
+
             settingsGroup(palette: palette) {
                 toggleRow(
                     "Keep Cleanup Model Warm",
@@ -413,15 +420,24 @@ struct SettingsView: View {
         }
     }
 
+    private var allManagedModelIDs: [String] {
+        (
+            appState.asrModels
+                + appState.cleanupModels
+                + appState.enhancerModels
+                + appState.vadModels
+                + appState.turnModels
+        ).map(\.id)
+    }
+
     private func refreshModelCacheStatuses() async {
-        let modelIDs = (appState.asrModels + appState.cleanupModels).map(\.id)
-        await modelCache.refresh(modelIDs: modelIDs)
+        await modelCache.refresh(modelIDs: allManagedModelIDs)
     }
 
     private func modelList(
         title: String,
         models: [ModelOption],
-        selectedID: Binding<String>,
+        selectedID: Binding<String>?,
         palette: FinishPalette
     ) -> some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -431,7 +447,7 @@ struct SettingsView: View {
 
             VStack(spacing: 0) {
                 ForEach(Array(models.enumerated()), id: \.element.id) { index, model in
-                    let isSelected = selectedID.wrappedValue == model.id
+                    let isSelected = selectedID?.wrappedValue == model.id
                     let verdict = model.compatibility(with: appState.languageMode)
 
                     if index > 0 {
@@ -440,7 +456,7 @@ struct SettingsView: View {
 
                     HStack(spacing: 10) {
                         Button {
-                            selectedID.wrappedValue = model.id
+                            selectedID?.wrappedValue = model.id
                         } label: {
                             HStack(spacing: 12) {
                                 VStack(alignment: .leading, spacing: 3) {
@@ -512,7 +528,7 @@ struct SettingsView: View {
                                   case .installed = status
                         {
                             Button("Remove") {
-                                let allIDs = (appState.asrModels + appState.cleanupModels).map(\.id)
+                                let allIDs = allManagedModelIDs
                                 Task { await modelCache.remove(modelID: model.id, allModelIDs: allIDs) }
                             }
                             .buttonStyle(.plain)
@@ -525,7 +541,7 @@ struct SettingsView: View {
                             HStack(spacing: 8) {
                                 if LocalmocoCore.modelDownloadInfo(modelID: model.id) != nil {
                                     Button("Retry") {
-                                        let allIDs = (appState.asrModels + appState.cleanupModels).map(\.id)
+                                        let allIDs = allManagedModelIDs
                                         Task { await modelCache.download(modelID: model.id, allModelIDs: allIDs) }
                                     }
                                     .buttonStyle(.plain)
@@ -534,7 +550,7 @@ struct SettingsView: View {
                                     .disabled(modelCache.busyModelIDs.contains(model.id))
                                 }
                                 Button("Remove") {
-                                    let allIDs = (appState.asrModels + appState.cleanupModels).map(\.id)
+                                    let allIDs = allManagedModelIDs
                                     Task { await modelCache.remove(modelID: model.id, allModelIDs: allIDs) }
                                 }
                                 .buttonStyle(.plain)
@@ -547,7 +563,7 @@ struct SettingsView: View {
                                   LocalmocoCore.modelDownloadInfo(modelID: model.id) != nil
                         {
                             Button("Download") {
-                                let allIDs = (appState.asrModels + appState.cleanupModels).map(\.id)
+                                let allIDs = allManagedModelIDs
                                 Task { await modelCache.download(modelID: model.id, allModelIDs: allIDs) }
                             }
                             .buttonStyle(.plain)
@@ -559,12 +575,14 @@ struct SettingsView: View {
                             .disabled(modelCache.busyModelIDs.contains(model.id))
                         }
 
-                        Button {
-                            selectedID.wrappedValue = model.id
-                        } label: {
-                            radioIndicator(selected: isSelected, palette: palette)
+                        if let selectedID {
+                            Button {
+                                selectedID.wrappedValue = model.id
+                            } label: {
+                                radioIndicator(selected: isSelected, palette: palette)
+                            }
+                            .buttonStyle(.plain)
                         }
-                        .buttonStyle(.plain)
                     }
                     .padding(.horizontal, 14)
                     .padding(.vertical, 10)

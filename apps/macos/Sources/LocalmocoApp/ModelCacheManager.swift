@@ -85,63 +85,73 @@ final class ModelCacheManager {
             cancelledModelIDs.remove(modelID)
         }
 
-        var downloadedFileURL: URL?
+        var installed = false
         var lastFailure: Error?
+        let cacheDir = LocalmocoCore.defaultModelCacheDirectory
+        let expectedSHA = info.sha256
 
         for url in info.urls {
             if cancelledModelIDs.contains(modelID) || Task.isCancelled {
+                lastFailure = nil
                 break
             }
+            verifyingModelIDs.remove(modelID)
             downloadProgress[modelID] = 0.0
             let handle = StreamingDownloadHandle()
             activeDownloadHandles[modelID] = handle
 
+            let tempFile: URL
             do {
-                let tempFile = try await handle.download(from: url) { [weak self] fraction in
+                tempFile = try await handle.download(from: url) { [weak self] fraction in
                     Task { @MainActor [weak self] in
                         guard let self, self.downloadProgress[modelID] != nil else { return }
                         self.downloadProgress[modelID] = fraction
                     }
                 }
-                downloadedFileURL = tempFile
-                break
             } catch {
                 if cancelledModelIDs.contains(modelID) || isCancellationError(error) {
                     lastFailure = nil
                     break
                 }
                 lastFailure = error
+                continue
+            }
+
+            defer {
+                try? FileManager.default.removeItem(at: tempFile)
+            }
+
+            // Honor late Cancel clicks that arrived right as the transfer finished, before verification.
+            if cancelledModelIDs.contains(modelID) || Task.isCancelled {
+                lastFailure = nil
+                break
+            }
+
+            downloadProgress.removeValue(forKey: modelID)
+            verifyingModelIDs.insert(modelID)
+
+            do {
+                try await Task.detached(priority: .userInitiated) {
+                    try LocalmocoCore.installModelFile(
+                        modelID: modelID,
+                        sourceFilePath: tempFile.path,
+                        expectedSHA256: expectedSHA,
+                        cacheDir: cacheDir
+                    )
+                }.value
+                installed = true
+                lastFailure = nil
+                break
+            } catch {
+                // If the mirror served a stale/corrupted artifact, fall through to the next URL
+                // (e.g. pinned upstream) instead of aborting before trying upstream.
+                verifyingModelIDs.remove(modelID)
+                lastFailure = error
             }
         }
 
-        guard let tempFile = downloadedFileURL else {
-            if let lastFailure {
-                lastErrorMessage = "Download failed for \(modelID): \(lastFailure.localizedDescription)"
-            }
-            await refresh(modelIDs: allModelIDs)
-            return
-        }
-
-        defer {
-            try? FileManager.default.removeItem(at: tempFile)
-        }
-
-        downloadProgress.removeValue(forKey: modelID)
-        verifyingModelIDs.insert(modelID)
-
-        let cacheDir = LocalmocoCore.defaultModelCacheDirectory
-        let expectedSHA = info.sha256
-        do {
-            try await Task.detached(priority: .userInitiated) {
-                try LocalmocoCore.installModelFile(
-                    modelID: modelID,
-                    sourceFilePath: tempFile.path,
-                    expectedSHA256: expectedSHA,
-                    cacheDir: cacheDir
-                )
-            }.value
-        } catch {
-            lastErrorMessage = "Verification failed for \(modelID): \(error.localizedDescription)"
+        if !installed, let lastFailure {
+            lastErrorMessage = "Failed to install \(modelID): \(lastFailure.localizedDescription)"
         }
 
         await refresh(modelIDs: allModelIDs)

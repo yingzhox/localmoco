@@ -6,13 +6,15 @@ import Security
 /// (`flowscribe-350m-q4`, `spokenly-cleanup-1`, `s1-mini-q4`, `openvoice-cleanup-0.6b`).
 ///
 /// Security & lifecycle invariants:
+/// - Verifies via macOS `libproc` (`proc_pidinfo` / `proc_pidfdinfo`) that our exact spawned child
+///   PID owns the `127.0.0.1:<port>` TCP `LISTEN` socket *before* sending any bearer token or
+///   dictation prompt, and rejects all HTTP redirects.
 /// - Authenticates every loopback request with a per-process 256-bit random `LLAMA_API_KEY`
-///   passed via process environment (not CLI args) and rejects all HTTP redirects.
-/// - Verifies peer identity via authenticated `/props` + unauthenticated `401` probe before
-///   sending any dictation text.
+///   passed via process environment (not CLI args).
 /// - Runs full SHA-256 verification only on cold start / model change (never on the warm path).
 /// - Falls back to deterministic rules if a completion is truncated or hits `stop_type == "limit"`.
-/// - Provides `terminateSynchronously()` so `applicationWillTerminate` stops the child before exit.
+/// - Atomically couples child launch with `terminateSynchronously()` so `applicationWillTerminate`
+///   cannot race with a cold-start launch.
 actor LocalLlamaCleanupRunner {
     private struct CompletionResponse: Decodable {
         let content: String?
@@ -43,16 +45,32 @@ actor LocalLlamaCleanupRunner {
         let process: Process
     }
 
-    /// Lock-protected reference to any running child process so `terminateSynchronously()`
-    /// can signal the child directly from `applicationWillTerminate` without awaiting the actor.
+    private struct PendingStartup {
+        let attemptID: UUID
+        let modelID: String
+        let modelPath: String
+        let task: Task<ReadyWorker?, Never>
+    }
+
+    /// Lock-protected child process registry that closes permanently on final app shutdown so
+    /// no concurrent cold-start launch can outlive `applicationWillTerminate`.
     private final class ProcessRegistry: @unchecked Sendable {
         private let lock = NSLock()
+        private var isShutDown = false
         private var processes: [UUID: Process] = [:]
 
-        func register(id: UUID, process: Process) {
+        /// Atomically checks shutdown state, spawns `process`, and registers it under `lock`.
+        func launchAndRegister(id: UUID, process: Process) -> Bool {
             lock.lock()
+            defer { lock.unlock() }
+            guard !isShutDown else { return false }
+            do {
+                try process.run()
+            } catch {
+                return false
+            }
             processes[id] = process
-            lock.unlock()
+            return true
         }
 
         func terminateAndRemove(id: UUID) {
@@ -64,8 +82,11 @@ actor LocalLlamaCleanupRunner {
             }
         }
 
-        func terminateAll() {
+        func terminateAll(closePermanently: Bool) {
             lock.lock()
+            if closePermanently {
+                isShutDown = true
+            }
             let all = Array(processes.values)
             processes.removeAll()
             lock.unlock()
@@ -92,7 +113,7 @@ actor LocalLlamaCleanupRunner {
     private let redirectDelegate = NoRedirectDelegate()
     private let urlSession: URLSession
     private var readyWorker: ReadyWorker?
-    private var pendingStartup: (modelID: String, modelPath: String, task: Task<ReadyWorker?, Never>)?
+    private var pendingStartup: PendingStartup?
 
     init() {
         let config = URLSessionConfiguration.ephemeral
@@ -107,14 +128,14 @@ actor LocalLlamaCleanupRunner {
     }
 
     deinit {
-        processRegistry.terminateAll()
+        processRegistry.terminateAll(closePermanently: true)
         urlSession.invalidateAndCancel()
     }
 
-    /// Synchronously terminates any active or starting `llama-server` child process.
-    /// Safe to invoke directly from `applicationWillTerminate` before AppKit exits.
+    /// Permanently closes the registry and synchronously terminates any active or starting
+    /// `llama-server` child process. Safe to invoke directly from `applicationWillTerminate`.
     nonisolated func terminateSynchronously() {
-        processRegistry.terminateAll()
+        processRegistry.terminateAll(closePermanently: true)
     }
 
     /// Locates an executable `llama-server` binary on disk (env override, app bundle, or Homebrew).
@@ -173,6 +194,17 @@ actor LocalLlamaCleanupRunner {
             return nil
         }
 
+        // Re-verify the exact child PID still owns `127.0.0.1:<port>` before transmitting text.
+        guard worker.process.isRunning,
+              Self.isChildProcessListening(
+                  pid: worker.process.processIdentifier,
+                  onLoopbackPort: worker.port
+              )
+        else {
+            teardownWorker(id: worker.id)
+            return nil
+        }
+
         guard let jsonBody = LocalmocoCore.buildLlamaCompletionRequest(
             modelID: modelID,
             rawText: rawText,
@@ -216,7 +248,7 @@ actor LocalLlamaCleanupRunner {
     }
 
     /// Terminates the resident `llama-server` worker so macOS immediately reclaims all Metal GPU
-    /// buffers and `mmap` pages (`<40 MB` idle RAM target).
+    /// buffers and `mmap` pages (`<40 MB` idle RAM target). Keeps the registry open for future runs.
     func unload() {
         pendingStartup?.task.cancel()
         pendingStartup = nil
@@ -224,7 +256,7 @@ actor LocalLlamaCleanupRunner {
             processRegistry.terminateAndRemove(id: worker.id)
             readyWorker = nil
         }
-        processRegistry.terminateAll()
+        processRegistry.terminateAll(closePermanently: false)
     }
 
     private func teardownWorker(id: UUID) {
@@ -265,6 +297,7 @@ actor LocalLlamaCleanupRunner {
             teardownWorker(id: old.id)
         }
 
+        let attemptID = UUID()
         let startupTask = Task<ReadyWorker?, Never> { [weak self] in
             guard let self else { return nil }
             return await self.startAndVerifyWorker(
@@ -273,17 +306,33 @@ actor LocalLlamaCleanupRunner {
                 cacheDir: cacheDir
             )
         }
-        pendingStartup = (modelID: modelID, modelPath: modelPath, task: startupTask)
+        pendingStartup = PendingStartup(
+            attemptID: attemptID,
+            modelID: modelID,
+            modelPath: modelPath,
+            task: startupTask
+        )
 
         let started = await startupTask.value
-        if pendingStartup?.modelID == modelID && pendingStartup?.modelPath == modelPath {
-            pendingStartup = nil
+        // Only publish if this exact attempt still owns `pendingStartup`; otherwise tear down the
+        // superseded child immediately so it cannot overwrite a newer model or leak resident RAM.
+        guard pendingStartup?.attemptID == attemptID else {
+            if let started {
+                processRegistry.terminateAndRemove(id: started.id)
+            }
+            return nil
         }
-        if let started, started.process.isRunning {
-            readyWorker = started
-            return started
+        pendingStartup = nil
+
+        guard let started, started.process.isRunning, !Task.isCancelled else {
+            if let started {
+                processRegistry.terminateAndRemove(id: started.id)
+            }
+            return nil
         }
-        return nil
+
+        readyWorker = started
+        return started
     }
 
     private func startAndVerifyWorker(
@@ -331,40 +380,38 @@ actor LocalLlamaCleanupRunner {
         proc.standardOutput = FileHandle.nullDevice
         proc.standardError = FileHandle.nullDevice
 
-        do {
-            try proc.run()
-        } catch {
+        // Launch and register atomically under `ProcessRegistry`'s lock so `terminateSynchronously()`
+        // during app quit cannot race past a newly spawned child.
+        guard processRegistry.launchAndRegister(id: workerID, process: proc) else {
             return nil
         }
-        processRegistry.register(id: workerID, process: proc)
 
-        guard let healthURL = URL(string: "http://127.0.0.1:\(port)/health"),
-              let propsURL = URL(string: "http://127.0.0.1:\(port)/props")
-        else {
+        guard let healthURL = URL(string: "http://127.0.0.1:\(port)/health") else {
             processRegistry.terminateAndRemove(id: workerID)
             return nil
         }
 
+        let childPID = proc.processIdentifier
         let deadline = Date().addingTimeInterval(6.0)
         while Date() < deadline {
             guard proc.isRunning, !Task.isCancelled else {
                 processRegistry.terminateAndRemove(id: workerID)
                 return nil
             }
-            var healthReq = URLRequest(url: healthURL)
-            healthReq.httpMethod = "GET"
-            healthReq.timeoutInterval = 0.25
-            healthReq.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+            // Wait until the macOS kernel confirms our exact child PID owns `127.0.0.1:<port>`
+            // in TCP LISTEN state BEFORE sending any bearer token or HTTP request.
+            if Self.isChildProcessListening(pid: childPID, onLoopbackPort: port) {
+                var healthReq = URLRequest(url: healthURL)
+                healthReq.httpMethod = "GET"
+                healthReq.timeoutInterval = 0.25
+                healthReq.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
 
-            if let (_, resp) = try? await urlSession.data(for: healthReq),
-               let http = resp as? HTTPURLResponse,
-               http.statusCode == 200
-            {
-                // Verify peer identity: an unauthenticated `/props` must be rejected with 401
-                // and an authenticated `/props` with our random 256-bit key must return 200.
-                if await verifyWorkerIdentity(propsURL: propsURL, apiKey: apiKey),
+                if let (_, resp) = try? await urlSession.data(for: healthReq),
+                   let http = resp as? HTTPURLResponse,
+                   http.statusCode == 200,
                    proc.isRunning,
-                   !Task.isCancelled
+                   !Task.isCancelled,
+                   Self.isChildProcessListening(pid: childPID, onLoopbackPort: port)
                 {
                     return ReadyWorker(
                         id: workerID,
@@ -385,28 +432,54 @@ actor LocalLlamaCleanupRunner {
         return nil
     }
 
-    private func verifyWorkerIdentity(propsURL: URL, apiKey: String) async -> Bool {
-        var unauthReq = URLRequest(url: propsURL)
-        unauthReq.httpMethod = "GET"
-        unauthReq.timeoutInterval = 0.5
-        guard let (_, unauthResp) = try? await urlSession.data(for: unauthReq),
-              let unauthHTTP = unauthResp as? HTTPURLResponse,
-              unauthHTTP.statusCode == 401
-        else {
-            return false
-        }
+    /// Queries the macOS kernel (`proc_pidinfo` + `proc_pidfdinfo`) to verify that `pid` owns a
+    /// TCP `LISTEN` socket bound specifically to `127.0.0.1:<port>`.
+    private static func isChildProcessListening(pid: pid_t, onLoopbackPort port: UInt16) -> Bool {
+        let bufferSize = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
+        guard bufferSize > 0 else { return false }
 
-        var authReq = URLRequest(url: propsURL)
-        authReq.httpMethod = "GET"
-        authReq.timeoutInterval = 0.5
-        authReq.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
-        guard let (_, authResp) = try? await urlSession.data(for: authReq),
-              let authHTTP = authResp as? HTTPURLResponse,
-              authHTTP.statusCode == 200
-        else {
-            return false
+        let fdInfoStride = MemoryLayout<proc_fdinfo>.stride
+        let count = Int(bufferSize) / fdInfoStride
+        var fdInfos = [proc_fdinfo](repeating: proc_fdinfo(), count: count)
+        let filledBytes = fdInfos.withUnsafeMutableBytes { rawBuf in
+            proc_pidinfo(pid, PROC_PIDLISTFDS, 0, rawBuf.baseAddress, Int32(rawBuf.count))
         }
-        return true
+        guard filledBytes > 0 else { return false }
+
+        let filledCount = Int(filledBytes) / fdInfoStride
+        let loopbackIPv4 = inet_addr("127.0.0.1")
+
+        for idx in 0 ..< filledCount {
+            let info = fdInfos[idx]
+            guard info.proc_fdtype == UInt32(PROX_FDTYPE_SOCKET) else { continue }
+
+            var sockInfo = socket_fdinfo()
+            let sockSize = Int32(MemoryLayout<socket_fdinfo>.size)
+            let readBytes = proc_pidfdinfo(
+                pid,
+                info.proc_fd,
+                PROC_PIDFDSOCKETINFO,
+                &sockInfo,
+                sockSize
+            )
+            guard readBytes == sockSize else { continue }
+
+            let psi = sockInfo.psi
+            guard psi.soi_family == AF_INET,
+                  psi.soi_kind == SOCKINFO_TCP,
+                  psi.soi_proto.pri_tcp.tcpsi_state == TSI_S_LISTEN
+            else {
+                continue
+            }
+
+            let tcpIn = psi.soi_proto.pri_tcp.tcpsi_ini
+            let localPort = UInt16(bigEndian: UInt16(truncatingIfNeeded: tcpIn.insi_lport))
+            let localAddr = tcpIn.insi_laddr.ina_46.i46a_addr4.s_addr
+            if localPort == port && localAddr == loopbackIPv4 {
+                return true
+            }
+        }
+        return false
     }
 
     private static func fileFingerprint(atPath path: String) -> FileFingerprint? {

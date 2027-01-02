@@ -39,6 +39,7 @@ typedef struct LocalmocoSessionHandle LocalmocoSessionHandle;
 #define LOCALMOCO_PROMPT_S1_MINI 2
 #define LOCALMOCO_PROMPT_PLAIN_CHAT 3
 #define LOCALMOCO_PROMPT_STRUCTURED_JSON 4
+#define LOCALMOCO_PROMPT_GEMMA_TURN 5
 
 /* Catalog metric provenance wire constants. */
 #define LOCALMOCO_METRIC_SOURCE_MEASURED 0

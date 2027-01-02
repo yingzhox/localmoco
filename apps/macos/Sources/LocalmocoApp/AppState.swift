@@ -353,6 +353,15 @@ final class LocalmocoAppState {
             licenseLabel: "MIT"
         ),
         ModelOption(
+            id: "phonon-2.5-en",
+            name: "Phonon-2.5 English (High RAM)",
+            languageTag: .englishOnly,
+            paramLabel: "600M",
+            sizeLabel: "158 MB",
+            runtimeLabel: "MLX",
+            licenseLabel: "CC-BY-4.0"
+        ),
+        ModelOption(
             id: "qwen3-asr-streaming",
             name: "Qwen3-ASR 0.6B (High RAM)",
             languageTag: .codeSwitching,

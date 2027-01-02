@@ -232,6 +232,7 @@ enum LocalmocoCore {
         case s1Mini = 2
         case plainChat = 3
         case structuredJson = 4
+        case gemmaTurn = 5
     }
 
     struct FormattedCleanupPrompt: Equatable, Sendable {

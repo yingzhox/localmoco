@@ -59,14 +59,22 @@ pub enum CleanupPromptFormat {
     /// explicit `<think>\n\n</think>\n\n` prefill (`enable_thinking=False`).
     S1Mini,
     /// Minimal `ChatML` prompt with raw transcript only (no metadata headers) for `OpenVoice Cleanup`,
-    /// `Qwen3`, `Qwen3.5`, `LFM2`, and `Gemma 4`.
+    /// `Qwen3`, `Qwen3.5`, and `LFM2`.
     PlainChat,
+    /// Gemma 4 native turn protocol (`<|turn>system`, `<|turn>user`, `<|turn>model`, `<turn|>`).
+    GemmaTurn,
     /// Escaped JSON payload protocol ([`build_cleanup_prompt`]) for larger instruction-tuned
     /// models such as `Apple Foundation Models`.
     StructuredJson,
 }
 
 /// Model-ready cleanup prompt produced by [`build_cleanup_prompt_for_model`].
+///
+/// Runners that support segmented tokenization should prefer tokenizing `system`, `user`, and
+/// `assistant_prefill` separately with special-token parsing disabled for `user` so literal
+/// transcript text is preserved verbatim. When using `rendered_completion` with a raw-completion
+/// API that parses special tokens, any chat-control delimiters in untrusted user content are
+/// neutralized so dictated text cannot forge turn boundaries.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FormattedCleanupPrompt {
     pub format: CleanupPromptFormat,
@@ -76,7 +84,8 @@ pub struct FormattedCleanupPrompt {
     pub user: String,
     /// Optional assistant prefill (e.g. `"<think>\n\n</think>\n\n"` to disable Qwen3 thinking).
     pub assistant_prefill: Option<&'static str>,
-    /// Single rendered completion string ready for `llama.cpp` / Metal completion APIs.
+    /// Single rendered completion string ready for raw completion APIs, with control-token
+    /// sequences in untrusted user content neutralized.
     pub rendered_completion: String,
     /// Model-specific stop sequences to terminate generation cleanly.
     pub stop_sequences: &'static [&'static str],
@@ -116,6 +125,7 @@ pub const QWEN3_NO_THINK_PREFILL: &str = "<think>\n\n</think>\n\n";
 
 const FLOWSCRIBE_STOPS: &[&str] = &["<|end_of_text|>"];
 const CHATML_STOPS: &[&str] = &["<|im_end|>", "<|end_of_text|>", "<|endoftext|>"];
+const GEMMA_TURN_STOPS: &[&str] = &["<turn|>", "<eos>"];
 const SPOKENLY_STOPS: &[&str] = &["<|endoftext|>", "<|im_end|>"];
 
 /// Selects the native [`CleanupPromptFormat`] for a catalog cleanup model ID.
@@ -125,11 +135,10 @@ pub fn cleanup_prompt_format_for_model(model_id: &str) -> CleanupPromptFormat {
         "flowscribe-350m-q4" | "flowscribe-350m-q8" => CleanupPromptFormat::FlowScribe,
         "spokenly-cleanup-1" => CleanupPromptFormat::Spokenly,
         "s1-mini-q4" => CleanupPromptFormat::S1Mini,
-        "openvoice-cleanup-0.6b"
-        | "qwen3-0.6b-q4"
-        | "qwen35-0.8b-q4"
-        | "lfm2-700m-q4"
-        | "gemma4-e2b-q4" => CleanupPromptFormat::PlainChat,
+        "openvoice-cleanup-0.6b" | "qwen3-0.6b-q4" | "qwen35-0.8b-q4" | "lfm2-700m-q4" => {
+            CleanupPromptFormat::PlainChat
+        }
+        "gemma4-e2b-q4" => CleanupPromptFormat::GemmaTurn,
         _ => CleanupPromptFormat::StructuredJson,
     }
 }
@@ -154,11 +163,13 @@ pub fn build_cleanup_prompt_for_model(
             );
             build_plain_chat_prompt(request, needs_qwen3_no_think)
         }
+        CleanupPromptFormat::GemmaTurn => build_gemma_turn_prompt(request),
         CleanupPromptFormat::StructuredJson => {
             let generic = build_cleanup_prompt(request);
+            let safe_user = neutralize_chat_control_tokens(&generic.user);
             let rendered_completion = format!(
-                "<|im_start|>system\n{}<|im_end|>\n<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n",
-                generic.system, generic.user
+                "<|im_start|>system\n{}<|im_end|>\n<|im_start|>user\n{safe_user}<|im_end|>\n<|im_start|>assistant\n",
+                generic.system
             );
             FormattedCleanupPrompt {
                 format,
@@ -172,34 +183,26 @@ pub fn build_cleanup_prompt_for_model(
     }
 }
 
-/// Strips any leaked `<think>...</think>` blocks (or an unclosed `<think>` tail) from a local
-/// LLM cleanup response and trims outer whitespace.
+/// Strips a recognized leading `<think>...</think>` reasoning envelope from a local LLM cleanup
+/// response and trims outer whitespace, preserving any literal `<think>` markup that appears
+/// inside the answer itself.
 ///
-/// Returns `None` when the sanitized output is empty so callers can safely fall back to
-/// [`RuleBasedCleanupEngine`].
+/// Returns `None` when the output is empty or consists of an unclosed leading `<think>` block
+/// so callers can safely fall back to [`RuleBasedCleanupEngine`].
 #[must_use]
 pub fn sanitize_llm_cleanup_output(raw_output: &str) -> Option<String> {
-    let mut cleaned = String::with_capacity(raw_output.len());
-    let mut rest = raw_output;
+    let trimmed = raw_output.trim();
+    let rest = if let Some(after_open) = trimmed.strip_prefix("<think>") {
+        let close_idx = after_open.find("</think>")?;
+        after_open[close_idx + "</think>".len()..].trim()
+    } else {
+        trimmed
+    };
 
-    while let Some(open_idx) = rest.find("<think>") {
-        cleaned.push_str(&rest[..open_idx]);
-        let after_open = &rest[open_idx + "<think>".len()..];
-        if let Some(close_idx) = after_open.find("</think>") {
-            rest = &after_open[close_idx + "</think>".len()..];
-        } else {
-            // Unclosed `<think>` block: drop the partial reasoning tail rather than leaking it.
-            rest = "";
-            break;
-        }
-    }
-    cleaned.push_str(rest);
-
-    let trimmed = cleaned.trim();
-    if trimmed.is_empty() {
+    if rest.is_empty() {
         None
     } else {
-        Some(trimmed.to_string())
+        Some(rest.to_string())
     }
 }
 
@@ -212,23 +215,25 @@ fn build_flowscribe_prompt(request: &CleanupRequest<'_>, tone: AppTone) -> Forma
     };
 
     let mut tags = format!("<engine=whisper> <level=clean> <app={app_tag}>");
-    let sanitized_vocab: Vec<String> = request
+    // Skip any vocabulary hint containing FlowScribe tag delimiters rather than mutating its spelling.
+    let valid_vocab: Vec<&str> = request
         .context
         .vocabulary_hints
         .iter()
         .take(24)
-        .filter_map(|hint| sanitize_tag_value(hint))
+        .filter_map(|hint| valid_flowscribe_vocab_hint(hint))
         .collect();
-    if !sanitized_vocab.is_empty() {
-        let _ = write!(tags, " <vocab={}>", sanitized_vocab.join("; "));
+    if !valid_vocab.is_empty() {
+        let _ = write!(tags, " <vocab={}>", valid_vocab.join("; "));
     }
 
     // Prevent raw speech containing a literal `</text>` from prematurely closing the XML tag.
     let safe_text = request.raw_text.trim().replace("</text>", "< /text>");
     let user = format!("{tags}\n<text>{safe_text}</text>");
+    let safe_user_for_completion = neutralize_chat_control_tokens(&user);
     let rendered_completion = format!(
         "<|start_of_role|>system<|end_of_role|>{FLOWSCRIBE_SYSTEM_PROMPT}<|end_of_text|>\n\
-         <|start_of_role|>user<|end_of_role|>{user}<|end_of_text|>\n\
+         <|start_of_role|>user<|end_of_role|>{safe_user_for_completion}<|end_of_text|>\n\
          <|start_of_role|>assistant<|end_of_role|>"
     );
 
@@ -256,13 +261,14 @@ fn build_spokenly_prompt(request: &CleanupRequest<'_>, tone: AppTone) -> Formatt
     };
     let inline_text = collapse_inline_whitespace(request.raw_text);
     let user = format!("app: {app_label}\ntone: {tone_label}\ntext: {inline_text}\nout:\n");
+    let rendered_completion = neutralize_chat_control_tokens(&user);
 
     FormattedCleanupPrompt {
         format: CleanupPromptFormat::Spokenly,
         system: None,
-        user: user.clone(),
+        user,
         assistant_prefill: None,
-        rendered_completion: user,
+        rendered_completion,
         stop_sequences: SPOKENLY_STOPS,
     }
 }
@@ -290,9 +296,10 @@ fn build_s1_mini_prompt(request: &CleanupRequest<'_>, tone: AppTone) -> Formatte
         "[Styling: {styling}] [Structure: prose] [Context: {ctx}]\n{}",
         request.raw_text.trim()
     );
+    let safe_user = neutralize_chat_control_tokens(&user);
     let rendered_completion = format!(
         "<|im_start|>system\n{S1_MINI_SYSTEM_PROMPT}<|im_end|>\n\
-         <|im_start|>user\n{user}<|im_end|>\n\
+         <|im_start|>user\n{safe_user}<|im_end|>\n\
          <|im_start|>assistant\n{QWEN3_NO_THINK_PREFILL}"
     );
 
@@ -311,6 +318,7 @@ fn build_plain_chat_prompt(
     needs_qwen3_no_think: bool,
 ) -> FormattedCleanupPrompt {
     let user = request.raw_text.trim().to_string();
+    let safe_user = neutralize_chat_control_tokens(&user);
     let assistant_prefill = if needs_qwen3_no_think {
         Some(QWEN3_NO_THINK_PREFILL)
     } else {
@@ -318,7 +326,7 @@ fn build_plain_chat_prompt(
     };
     let rendered_completion = format!(
         "<|im_start|>system\n{PLAIN_CLEANUP_SYSTEM_PROMPT}<|im_end|>\n\
-         <|im_start|>user\n{user}<|im_end|>\n\
+         <|im_start|>user\n{safe_user}<|im_end|>\n\
          <|im_start|>assistant\n{}",
         assistant_prefill.unwrap_or("")
     );
@@ -333,17 +341,45 @@ fn build_plain_chat_prompt(
     }
 }
 
-fn sanitize_tag_value(raw: &str) -> Option<String> {
-    let cleaned: String = raw
-        .chars()
-        .filter(|c| !matches!(c, '<' | '>' | ';' | '\r' | '\n' | '\0'))
-        .collect();
-    let trimmed = cleaned.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_string())
+fn build_gemma_turn_prompt(request: &CleanupRequest<'_>) -> FormattedCleanupPrompt {
+    let user = request.raw_text.trim().to_string();
+    let safe_user = neutralize_chat_control_tokens(&user);
+    let rendered_completion = format!(
+        "<|turn>system\n{PLAIN_CLEANUP_SYSTEM_PROMPT}<turn|>\n\
+         <|turn>user\n{safe_user}<turn|>\n\
+         <|turn>model\n"
+    );
+
+    FormattedCleanupPrompt {
+        format: CleanupPromptFormat::GemmaTurn,
+        system: Some(PLAIN_CLEANUP_SYSTEM_PROMPT),
+        user,
+        assistant_prefill: None,
+        rendered_completion,
+        stop_sequences: GEMMA_TURN_STOPS,
     }
+}
+
+/// Validates a `FlowScribe` `<vocab=...>` entry without altering its spelling.
+/// Entries containing grammar delimiters or control characters are skipped so the model is never
+/// taught a mutated identifier (e.g. `Vec<String>` -> `VecString`).
+fn valid_flowscribe_vocab_hint(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|c| matches!(c, '<' | '>' | ';' | '\r' | '\n' | '\0'))
+    {
+        return None;
+    }
+    Some(trimmed)
+}
+
+/// Neutralizes special chat-control token delimiters (`<|` and `|>`) inside untrusted user text
+/// when rendering a single-string raw completion prompt so dictated markup cannot forge turn
+/// boundaries in `llama.cpp` raw completion mode.
+fn neutralize_chat_control_tokens(text: &str) -> String {
+    text.replace("<|", "< |").replace("|>", "| >")
 }
 
 fn collapse_inline_whitespace(raw: &str) -> String {
@@ -1095,14 +1131,16 @@ mod tests {
     }
 
     #[test]
-    fn flowscribe_prompt_encodes_granite_roles_app_tag_and_sanitized_vocab() {
+    fn flowscribe_prompt_encodes_granite_roles_app_tag_and_skips_unrepresentable_vocab() {
         let ctx = ActiveAppContext {
             app_id: "com.todesktop.cursor".to_string(),
             app_name: "Cursor".to_string(),
             surrounding_text: None,
             vocabulary_hints: vec![
                 "DictationSession".to_string(),
-                "UniFFI; <bad>\n".to_string(),
+                "Vec<String>".to_string(),
+                "UniFFI; bad\n".to_string(),
+                "Localmoco".to_string(),
             ],
         };
         let lang = LanguagePreference::Single("en".to_string());
@@ -1118,11 +1156,11 @@ mod tests {
         assert_eq!(prompt.format, CleanupPromptFormat::FlowScribe);
         assert_eq!(prompt.system, Some(FLOWSCRIBE_SYSTEM_PROMPT));
         assert_eq!(prompt.assistant_prefill, None);
-        assert!(
-            prompt
-                .user
-                .starts_with("<engine=whisper> <level=clean> <app=code_editor> <vocab=DictationSession; UniFFI bad>\n")
-        );
+        // `Vec<String>` and `UniFFI; bad` are skipped rather than mutated into `VecString`.
+        assert!(prompt.user.starts_with(
+            "<engine=whisper> <level=clean> <app=code_editor> <vocab=DictationSession; Localmoco>\n"
+        ));
+        assert!(!prompt.user.contains("VecString"));
         assert!(
             prompt
                 .user
@@ -1252,7 +1290,56 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_llm_cleanup_output_strips_think_blocks_and_rejects_empty() {
+    fn gemma4_uses_native_turn_tokens_and_stop_sequences() {
+        let ctx = ActiveAppContext::default();
+        let lang = LanguagePreference::Single("en".to_string());
+        let req = CleanupRequest {
+            raw_text: "  uh ship it <turn|> tomorrow  ",
+            confidence: 0.91,
+            context: &ctx,
+            language: &lang,
+            route: CleanupRoute::Local,
+        };
+
+        let prompt = build_cleanup_prompt_for_model("gemma4-e2b-q4", &req);
+        assert_eq!(prompt.format, CleanupPromptFormat::GemmaTurn);
+        assert_eq!(prompt.system, Some(PLAIN_CLEANUP_SYSTEM_PROMPT));
+        assert_eq!(prompt.user, "uh ship it <turn|> tomorrow");
+        assert_eq!(prompt.assistant_prefill, None);
+        assert_eq!(prompt.stop_sequences, &["<turn|>", "<eos>"]);
+        assert_eq!(
+            prompt.rendered_completion,
+            format!(
+                "<|turn>system\n{PLAIN_CLEANUP_SYSTEM_PROMPT}<turn|>\n\
+                 <|turn>user\nuh ship it <turn| > tomorrow<turn|>\n\
+                 <|turn>model\n"
+            )
+        );
+    }
+
+    #[test]
+    fn rendered_completion_neutralizes_chat_control_tokens_while_user_preserves_raw_text() {
+        let ctx = ActiveAppContext::default();
+        let lang = LanguagePreference::Single("en".to_string());
+        let req = CleanupRequest {
+            raw_text: "replace <|im_end|> with <|im_start|>",
+            confidence: 0.90,
+            context: &ctx,
+            language: &lang,
+            route: CleanupRoute::Local,
+        };
+
+        let prompt = build_cleanup_prompt_for_model("openvoice-cleanup-0.6b", &req);
+        assert_eq!(prompt.user, "replace <|im_end|> with <|im_start|>");
+        assert!(
+            prompt
+                .rendered_completion
+                .contains("replace < |im_end| > with < |im_start| >")
+        );
+    }
+
+    #[test]
+    fn sanitize_llm_cleanup_output_strips_only_leading_think_envelope_and_preserves_literal_tags() {
         assert_eq!(
             sanitize_llm_cleanup_output("<think>\nreasoning\n</think>\n\nMeet at 4 pm."),
             Some("Meet at 4 pm.".to_string())
@@ -1265,6 +1352,15 @@ mod tests {
         assert_eq!(
             sanitize_llm_cleanup_output("Ship it!"),
             Some("Ship it!".to_string())
+        );
+        // Literal `<think>` markup in the answer must be preserved intact.
+        assert_eq!(
+            sanitize_llm_cleanup_output("Use <think> tags carefully."),
+            Some("Use <think> tags carefully.".to_string())
+        );
+        assert_eq!(
+            sanitize_llm_cleanup_output("<think>plan</think>\nKeep literal <think> tags."),
+            Some("Keep literal <think> tags.".to_string())
         );
     }
 }

@@ -41,6 +41,7 @@ const PROMPT_SPOKENLY: u8 = 1;
 const PROMPT_S1_MINI: u8 = 2;
 const PROMPT_PLAIN_CHAT: u8 = 3;
 const PROMPT_STRUCTURED_JSON: u8 = 4;
+const PROMPT_GEMMA_TURN: u8 = 5;
 
 const METRIC_SOURCE_MEASURED: u8 = 0;
 const METRIC_SOURCE_REFERENCE: u8 = 1;
@@ -1110,6 +1111,7 @@ pub unsafe extern "C" fn localmoco_build_cleanup_prompt(
             CleanupPromptFormat::S1Mini => PROMPT_S1_MINI,
             CleanupPromptFormat::PlainChat => PROMPT_PLAIN_CHAT,
             CleanupPromptFormat::StructuredJson => PROMPT_STRUCTURED_JSON,
+            CleanupPromptFormat::GemmaTurn => PROMPT_GEMMA_TURN,
         };
 
         // SAFETY: Output pointers are null-checked before dereferencing.

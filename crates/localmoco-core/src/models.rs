@@ -323,14 +323,15 @@ const BUILTIN_MODELS: &[ModelDescriptor] = &[
         param_count_millions: 0,
         download_size_mb: 0,
         // Out-of-process macOS 26 speech service (~21 MB in-app RSS measured).
-        active_ram_mb: 21,
-        typical_latency_ms: 96,
+        // Measured Apple M4 Pro (120 real public clips: LibriSpeech Other, AMI IHM, Earnings22).
+        active_ram_mb: 23,
+        typical_latency_ms: 102,
         license: "Apple OS",
         sha256: None,
         metrics: Some(ModelMetrics {
-            quality_score: 4,
+            quality_score: 3,
             speed_score: 4,
-            quality_label: "14.6% WER",
+            quality_label: "20.3% WER",
             source: MetricSource::Measured,
         }),
     },
@@ -346,15 +347,15 @@ const BUILTIN_MODELS: &[ModelDescriptor] = &[
         param_count_millions: 600,
         // Verified FluidAudio CoreML bundle on disk (214 MB; raw safetensors 178 MB).
         download_size_mb: 214,
-        // Measured Apple M4 Pro phys_footprint with `.cpuAndGPU` (Peak RSS: 457 MB; avoids ANE compile fail).
-        active_ram_mb: 342,
+        // Measured Apple M4 Pro phys_footprint with `.cpuAndGPU` on 120 public clips (Peak RSS: 386 MB).
+        active_ram_mb: 287,
         typical_latency_ms: 71,
         license: "CC-BY-4.0",
         sha256: None,
         metrics: Some(ModelMetrics {
             quality_score: 5,
             speed_score: 5,
-            quality_label: "8.0% WER",
+            quality_label: "8.1% WER",
             source: MetricSource::Measured,
         }),
     },
@@ -368,15 +369,15 @@ const BUILTIN_MODELS: &[ModelDescriptor] = &[
         param_count_millions: 34,
         // Verified moonshine-voice quantized streaming bundle (43.3 MiB / 45.4 MB).
         download_size_mb: 45,
-        // Measured Apple M4 Pro phys_footprint (Peak RSS: 259 MB).
-        active_ram_mb: 190,
-        typical_latency_ms: 33,
+        // Measured Apple M4 Pro phys_footprint on 120 public clips (Peak RSS: 361 MB).
+        active_ram_mb: 292,
+        typical_latency_ms: 24,
         license: "MIT",
         sha256: None,
         metrics: Some(ModelMetrics {
-            quality_score: 4,
+            quality_score: 3,
             speed_score: 5,
-            quality_label: "13.9% WER",
+            quality_label: "20.9% WER",
             source: MetricSource::Measured,
         }),
     },
@@ -388,16 +389,17 @@ const BUILTIN_MODELS: &[ModelDescriptor] = &[
         language_capability: LanguageCapability::EnglishOnly,
         supports_streaming: true,
         param_count_millions: 123,
-        download_size_mb: 170,
-        // Measured Apple M4 Pro phys_footprint (Peak RSS: 453 MB).
-        active_ram_mb: 304,
-        typical_latency_ms: 58,
+        // Verified moonshine-voice quantized small streaming bundle (135.9 MiB / 142.5 MB).
+        download_size_mb: 142,
+        // Measured Apple M4 Pro phys_footprint on 120 public clips up to 15s (Peak RSS: 698 MB).
+        active_ram_mb: 462,
+        typical_latency_ms: 49,
         license: "MIT",
         sha256: None,
         metrics: Some(ModelMetrics {
-            quality_score: 5,
+            quality_score: 4,
             speed_score: 5,
-            quality_label: "12.5% WER",
+            quality_label: "13.7% WER",
             source: MetricSource::Measured,
         }),
     },
@@ -411,15 +413,15 @@ const BUILTIN_MODELS: &[ModelDescriptor] = &[
         param_count_millions: 245,
         // Verified moonshine-voice quantized medium streaming bundle (256.8 MiB / 269.3 MB).
         download_size_mb: 269,
-        // Measured Apple M4 Pro phys_footprint (Peak RSS: 960 MB).
-        active_ram_mb: 687,
-        typical_latency_ms: 89,
+        // Measured Apple M4 Pro phys_footprint on 120 public clips (Peak RSS: 983 MB).
+        active_ram_mb: 588,
+        typical_latency_ms: 76,
         license: "MIT",
         sha256: None,
         metrics: Some(ModelMetrics {
-            quality_score: 5,
+            quality_score: 4,
             speed_score: 4,
-            quality_label: "8.3% WER",
+            quality_label: "12.7% WER",
             source: MetricSource::Measured,
         }),
     },
@@ -435,15 +437,15 @@ const BUILTIN_MODELS: &[ModelDescriptor] = &[
         param_count_millions: 65,
         // Verified upstream INT8 ONNX bundle (189.3 MiB / 198.5 MB).
         download_size_mb: 199,
-        // Measured Apple M4 Pro phys_footprint (Peak RSS: 508 MB incl. mmap).
-        active_ram_mb: 43,
-        typical_latency_ms: 19,
+        // Measured Apple M4 Pro phys_footprint on 160 public clips (Peak RSS: 479 MB).
+        active_ram_mb: 263,
+        typical_latency_ms: 23,
         license: "Apache-2.0",
         sha256: None,
         metrics: Some(ModelMetrics {
-            quality_score: 3,
+            quality_score: 1,
             speed_score: 5,
-            quality_label: "27.7% WER",
+            quality_label: "56.4% WER",
             source: MetricSource::Measured,
         }),
     },
@@ -457,15 +459,15 @@ const BUILTIN_MODELS: &[ModelDescriptor] = &[
         param_count_millions: 120,
         // Verified FluidAudio CoreML bundle on disk (220 MB; INT8 ONNX is 137 MB).
         download_size_mb: 220,
-        // Measured Apple M4 Pro phys_footprint (Peak RSS: 640 MB).
-        active_ram_mb: 281,
+        // Measured Apple M4 Pro phys_footprint on 120 public clips (Peak RSS: 441 MB).
+        active_ram_mb: 255,
         typical_latency_ms: 7,
         license: "NVIDIA Open Model",
         sha256: None,
         metrics: Some(ModelMetrics {
-            quality_score: 2,
+            quality_score: 3,
             speed_score: 5,
-            quality_label: "30.2% WER",
+            quality_label: "19.5% WER",
             source: MetricSource::Measured,
         }),
     },
@@ -524,61 +526,15 @@ const BUILTIN_MODELS: &[ModelDescriptor] = &[
         param_count_millions: 234,
         // Verified sherpa-onnx INT8 ONNX bundle (228.5 MiB / 239.6 MB).
         download_size_mb: 240,
-        // Measured Apple M4 Pro onnxruntime phys_footprint on <=15s utterances (Peak RSS: 376 MB).
+        // Measured Apple M4 Pro onnxruntime phys_footprint on <=6s dictation (628 MB peak across 15s clips).
         active_ram_mb: 348,
-        typical_latency_ms: 37,
+        typical_latency_ms: 47,
         license: "MIT",
         sha256: None,
         metrics: Some(ModelMetrics {
             quality_score: 5,
             speed_score: 5,
-            quality_label: "10.5% WER",
-            source: MetricSource::Measured,
-        }),
-    },
-    ModelDescriptor {
-        id: "phonon-2.5-en",
-        display_name: "Phonon-2.5 English (MLX)",
-        kind: ModelKind::Asr,
-        runtime: ModelRuntime::MlxSwift,
-        language_capability: LanguageCapability::EnglishOnly,
-        supports_streaming: false,
-        param_count_millions: 600,
-        // Verified FermionResearch/Phonon-2.5-English archive (156.1 MiB / 158 MB).
-        download_size_mb: 158,
-        // Measured Apple M4 Pro MLX phys_footprint with 64 MB cache cap (Peak RSS: 2112 MB).
-        active_ram_mb: 2249,
-        typical_latency_ms: 33,
-        license: "CC-BY-4.0",
-        sha256: None,
-        metrics: Some(ModelMetrics {
-            quality_score: 5,
-            speed_score: 5,
-            quality_label: "9.7% WER",
-            source: MetricSource::Measured,
-        }),
-    },
-    ModelDescriptor {
-        id: "phonon-2.5",
-        display_name: "Phonon-2.5 (25 EU Langs, MLX)",
-        kind: ModelKind::Asr,
-        runtime: ModelRuntime::MlxSwift,
-        language_capability: LanguageCapability::Multilingual {
-            languages: PARAKEET_EU_LANGS,
-        },
-        supports_streaming: false,
-        param_count_millions: 600,
-        // Verified FermionResearch/Phonon-2.5 archive (155.1 MiB / 156 MB).
-        download_size_mb: 156,
-        // Measured Apple M4 Pro fermion-research[mlx] phys_footprint (Peak RSS: 2713 MB).
-        active_ram_mb: 3825,
-        typical_latency_ms: 32,
-        license: "CC-BY-4.0",
-        sha256: None,
-        metrics: Some(ModelMetrics {
-            quality_score: 5,
-            speed_score: 5,
-            quality_label: "9.7% WER",
+            quality_label: "10.2% WER",
             source: MetricSource::Measured,
         }),
     },
@@ -1261,7 +1217,7 @@ mod tests {
 
         let moonshine_tiny =
             find_model("moonshine-streaming-tiny-en").expect("moonshine tiny exists");
-        assert!(moonshine_tiny.active_ram_mb < 200);
+        assert!(moonshine_tiny.active_ram_mb < 350);
         assert_eq!(moonshine_tiny.param_count_millions, 34);
         assert_eq!(moonshine_tiny.license, "MIT");
 

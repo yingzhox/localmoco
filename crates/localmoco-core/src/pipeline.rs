@@ -82,6 +82,7 @@ pub struct DictationSession<
     last_turn_eval_silence_ms: Option<u64>,
     last_turn_decision: Option<TurnDecision>,
     turn_audio_window: VecDeque<f32>,
+    turn_eval_frame: AudioFrame,
 }
 
 impl<T, C> DictationSession<T, C, PassthroughEnhancer, EnergyVad, SilenceTimeoutTurnDetector>
@@ -92,13 +93,14 @@ where
     #[must_use]
     pub fn new(asr: T, cleanup: C, privacy: PrivacyPolicy) -> Self {
         let default_language = LanguagePreference::default();
+        let format = AudioFormat::asr_default();
         Self {
             asr,
             cleanup,
             enhancer: PassthroughEnhancer,
             vad: EnergyVad::default(),
             turn_detector: SilenceTimeoutTurnDetector::default(),
-            format: AudioFormat::asr_default(),
+            format,
             privacy,
             language: default_language.clone(),
             active_language: default_language,
@@ -112,6 +114,10 @@ where
             last_turn_eval_silence_ms: None,
             last_turn_decision: None,
             turn_audio_window: VecDeque::new(),
+            turn_eval_frame: AudioFrame {
+                samples: Vec::new(),
+                sample_rate_hz: format.sample_rate_hz,
+            },
         }
     }
 }
@@ -160,6 +166,7 @@ where
             last_turn_eval_silence_ms: self.last_turn_eval_silence_ms,
             last_turn_decision: self.last_turn_decision,
             turn_audio_window: self.turn_audio_window,
+            turn_eval_frame: self.turn_eval_frame,
         }
     }
 
@@ -186,6 +193,7 @@ where
             last_turn_eval_silence_ms: self.last_turn_eval_silence_ms,
             last_turn_decision: self.last_turn_decision,
             turn_audio_window: self.turn_audio_window,
+            turn_eval_frame: self.turn_eval_frame,
         }
     }
 
@@ -215,6 +223,7 @@ where
             last_turn_eval_silence_ms: self.last_turn_eval_silence_ms,
             last_turn_decision: self.last_turn_decision,
             turn_audio_window: self.turn_audio_window,
+            turn_eval_frame: self.turn_eval_frame,
         }
     }
 
@@ -452,6 +461,10 @@ where
         self.turn_detector.unload();
         self.asr.unload();
         self.cleanup.unload();
+        self.turn_audio_window.clear();
+        self.turn_audio_window.shrink_to_fit();
+        self.turn_eval_frame.samples.clear();
+        self.turn_eval_frame.samples.shrink_to_fit();
         true
     }
 
@@ -501,17 +514,15 @@ where
         }
 
         self.last_turn_eval_silence_ms = Some(self.trailing_silence_ms);
-        let recent_samples = if self.turn_detector.needs_audio_window() {
-            self.turn_audio_window.iter().copied().collect()
-        } else {
-            Vec::new()
-        };
-        let recent_audio = AudioFrame {
-            samples: recent_samples,
-            sample_rate_hz: self.format.sample_rate_hz,
-        };
+        self.turn_eval_frame.sample_rate_hz = self.format.sample_rate_hz;
+        self.turn_eval_frame.samples.clear();
+        if self.turn_detector.needs_audio_window() {
+            let (first, second) = self.turn_audio_window.as_slices();
+            self.turn_eval_frame.samples.extend_from_slice(first);
+            self.turn_eval_frame.samples.extend_from_slice(second);
+        }
         let decision = self.turn_detector.evaluate(&TurnEvaluationInput {
-            recent_audio: &recent_audio,
+            recent_audio: &self.turn_eval_frame,
             trailing_silence_ms: self.trailing_silence_ms,
             speech_duration_ms: self.voiced_speech_ms,
         })?;

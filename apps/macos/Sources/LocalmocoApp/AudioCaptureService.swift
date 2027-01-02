@@ -16,15 +16,14 @@ final class AudioCaptureService: @unchecked Sendable {
     private struct CaptureBufferState {
         var isCapturing = false
         var generation: UInt64 = 0
+        var retainSamples16k = true
+        var receivedAnyAudio = false
+        var latestAmplitude: Double = 0.0
         var samples16k: [Float] = []
-        var lastAmplitudeDispatchTime: TimeInterval = 0
     }
 
     private let engine = AVAudioEngine()
     private let state = OSAllocatedUnfairLock(initialState: CaptureBufferState())
-
-    /// Called on the main actor with `(generation, amplitude)` where amplitude is in `0.0...1.0`.
-    var onAmplitude: (@MainActor @Sendable (UInt64, Double) -> Void)?
 
     /// Called synchronously on the audio tap thread with each live PCM buffer for streaming ASR.
     var onAudioBuffer: (@Sendable (AVAudioPCMBuffer) -> Void)?
@@ -32,6 +31,15 @@ final class AudioCaptureService: @unchecked Sendable {
     /// Called synchronously on the audio tap thread with pre-converted 16 kHz mono float samples
     /// (zero extra allocations or conversions on the tap thread).
     var onSamples16k: (@Sendable (UnsafeBufferPointer<Float>) -> Void)?
+
+    /// Reads the latest normalized RMS amplitude (`0.0...1.0`) for `generation` without
+    /// spawning Swift `Task`s from the real-time CoreAudio tap callback.
+    func currentAmplitude(for generation: UInt64) -> Double? {
+        state.withLock { s in
+            guard s.isCapturing, s.generation == generation else { return nil }
+            return s.latestAmplitude
+        }
+    }
 
     /// Enumerates connected audio input devices using `AVCaptureDevice.DiscoverySession`.
     static func availableInputDeviceNames() -> [String] {
@@ -45,42 +53,51 @@ final class AudioCaptureService: @unchecked Sendable {
     }
 
     /// Starts live microphone capture and returns the session generation token.
+    /// Set `retainSamples16k = false` when a streaming recognizer consumes `onAudioBuffer` directly
+    /// and no buffered 16 kHz PCM fallback is needed, avoiding the 1.92 MB accumulation buffer.
     @discardableResult
-    func start() throws -> UInt64 {
+    func start(retainSamples16k: Bool = true) throws -> UInt64 {
         let inputNode = engine.inputNode
         let hwFormat = inputNode.outputFormat(forBus: 0)
         guard hwFormat.sampleRate > 0, hwFormat.channelCount > 0 else {
             throw AudioCaptureError.invalidHardwareFormat
         }
 
-        guard let targetFormat = AVAudioFormat(
-            commonFormat: .pcmFormatFloat32,
-            sampleRate: 16_000,
-            channels: 1,
-            interleaved: false
-        ),
-              let converter = AVAudioConverter(from: hwFormat, to: targetFormat)
-        else {
-            throw AudioCaptureError.converterUnavailable
+        let needs16kConversion = retainSamples16k || onSamples16k != nil
+        var converter: AVAudioConverter?
+        var reusableOutBuffer: AVAudioPCMBuffer?
+        let tapFrames: AVAudioFrameCount = 1_024
+
+        if needs16kConversion {
+            guard let targetFormat = AVAudioFormat(
+                commonFormat: .pcmFormatFloat32,
+                sampleRate: 16_000,
+                channels: 1,
+                interleaved: false
+            ),
+                  let createdConverter = AVAudioConverter(from: hwFormat, to: targetFormat)
+            else {
+                throw AudioCaptureError.converterUnavailable
+            }
+            converter = createdConverter
+            let ratio = targetFormat.sampleRate / hwFormat.sampleRate
+            let maxOutFrames = AVAudioFrameCount(max(64.0, ceil(Double(tapFrames) * ratio * 2.0)))
+            reusableOutBuffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: maxOutFrames)
         }
 
         let generation: UInt64 = state.withLock { s in
             s.generation &+= 1
             s.isCapturing = true
-            s.samples16k.removeAll(keepingCapacity: true)
-            if s.samples16k.capacity < 16_000 * 30 {
+            s.retainSamples16k = retainSamples16k
+            s.receivedAnyAudio = false
+            s.latestAmplitude = 0.0
+            s.samples16k.removeAll(keepingCapacity: retainSamples16k)
+            if retainSamples16k && s.samples16k.capacity < 16_000 * 30 {
                 s.samples16k.reserveCapacity(16_000 * 30)
             }
-            s.lastAmplitudeDispatchTime = 0
             return s.generation
         }
 
-        // Pre-allocate the conversion output buffer once outside the tap callback.
-        let tapFrames: AVAudioFrameCount = 1_024
-        let ratio = targetFormat.sampleRate / hwFormat.sampleRate
-        let maxOutFrames = AVAudioFrameCount(max(64.0, ceil(Double(tapFrames) * ratio * 2.0)))
-        let reusableOutBuffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: maxOutFrames)
-        let amplitudeCallback = onAmplitude
         let bufferCallback = onAudioBuffer
         let samplesCallback = onSamples16k
 
@@ -88,33 +105,29 @@ final class AudioCaptureService: @unchecked Sendable {
             guard let self else { return }
             bufferCallback?(buffer)
             let rms = Self.computeRMS(buffer: buffer)
-            let now = ProcessInfo.processInfo.systemUptime
 
-            let shouldDispatchAmplitude: Bool = self.state.withLock { s in
-                guard s.isCapturing, s.generation == generation else { return false }
-                if now - s.lastAmplitudeDispatchTime >= (1.0 / 30.0) {
-                    s.lastAmplitudeDispatchTime = now
-                    return true
-                }
-                return false
-            }
-
-            if shouldDispatchAmplitude, let amplitudeCallback {
-                Task { @MainActor in
-                    amplitudeCallback(generation, rms)
+            // Allocation-free real-time update: store scalar RMS for the UI ticker to poll.
+            self.state.withLockUnchecked { s in
+                if s.isCapturing && s.generation == generation {
+                    s.latestAmplitude = rms
+                    if buffer.frameLength > 0 {
+                        s.receivedAnyAudio = true
+                    }
                 }
             }
 
-            if let outBuffer = reusableOutBuffer {
+            if let converter, let outBuffer = reusableOutBuffer {
                 Self.convertAndAppendAllFrames(
                     buffer: buffer,
                     outBuffer: outBuffer,
                     converter: converter
                 ) { ptr in
                     samplesCallback?(ptr)
-                    self.state.withLockUnchecked { s in
-                        if s.isCapturing && s.generation == generation {
-                            s.samples16k.append(contentsOf: ptr)
+                    if retainSamples16k {
+                        self.state.withLockUnchecked { s in
+                            if s.isCapturing && s.generation == generation {
+                                s.samples16k.append(contentsOf: ptr)
+                            }
                         }
                     }
                 }
@@ -131,8 +144,8 @@ final class AudioCaptureService: @unchecked Sendable {
         }
     }
 
-    /// Stops capture and returns all accumulated 16 kHz mono PCM samples.
-    func stopAndDrainSamples() -> [Float] {
+    /// Stops capture and returns all accumulated 16 kHz mono PCM samples plus whether any audio arrived.
+    func stopAndDrainSamples() -> (samples: [Float], hadAudio: Bool) {
         stopInternal(returnSamples: true)
     }
 
@@ -141,20 +154,23 @@ final class AudioCaptureService: @unchecked Sendable {
         _ = stopInternal(returnSamples: false)
     }
 
-    private func stopInternal(returnSamples: Bool) -> [Float] {
+    private func stopInternal(returnSamples: Bool) -> (samples: [Float], hadAudio: Bool) {
         engine.inputNode.removeTap(onBus: 0)
         engine.stop()
 
         return state.withLock { s in
+            let hadAudio = s.receivedAnyAudio || !s.samples16k.isEmpty
             s.isCapturing = false
+            s.receivedAnyAudio = false
+            s.latestAmplitude = 0.0
             s.generation &+= 1
             if returnSamples {
                 let drained = s.samples16k
                 s.samples16k = []
-                return drained
+                return (drained, hadAudio)
             } else {
                 s.samples16k.removeAll(keepingCapacity: false)
-                return []
+                return ([], hadAudio)
             }
         }
     }

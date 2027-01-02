@@ -15,7 +15,36 @@ Apple Silicon benchmark results for Localmoco's candidate local Speech-to-Text (
 
 ---
 
-## 1. Speech-to-Text (ASR) Comparison
+## 1. Public Real-Speech ASR Benchmark (160 Human Utterances, Open ASR Splits + ASCEND)
+
+Evaluated in isolated processes on **160 real human speech utterances** (`12.3 min` total, `1.2–15 s` each, 16 kHz mono WAV) from four public academic / Open ASR Leaderboard test splits, scored uniformly with corpus-level Open ASR-style English normalization and Mixed Error Rate (EN words + CJK chars) on `CAiRE/ASCEND`:
+
+- **`openslr/librispeech_asr` (`test.other`):** 40 clips (`218.1 s`) — challenging accents & acoustics.
+- **`edinburghcstr/ami` (`ihm / test`):** 40 clips (`141.2 s`) — spontaneous conversational meetings (closest to live dictation).
+- **`distil-whisper/earnings22` (`chunked / test`):** 40 clips (`243.1 s`) — real business/financial jargon & proper nouns.
+- **`CAiRE/ASCEND` (`main / test`, mixed ZH+EN):** 40 clips (`135.3 s`) — spontaneous Mandarin–English code-switching.
+
+| Model ID | LibriSpeech Other | AMI IHM | Earnings22 | **EN Macro WER** | **ASCEND ZH-EN MER** | Finish p50 / p95 (ms) | RTF | `phys_footprint` / Peak RSS |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`parakeet-redux-coreml`** (`.cpuAndGPU`) | **2.4%** | **9.9%** | **11.9%** | **8.1%** | — | 70.6 / 86.9 | 0.0148 | **286.8 / 386.0 MB** |
+| **`sensevoice-small`** (`sherpa-onnx` INT8) | 4.7% | 11.8% | 14.1% | **10.2%** | **21.6%** | 47.1 / 105.1 | **0.0120** | 628.0* / 977.4 MB |
+| **`moonshine-v2-en-onnx`** (Medium Streaming) | 3.0% | 19.0% | 16.0% | **12.7%** | — | 76.4 / 229.6 | 0.2374 | 588.0 / 982.8 MB |
+| **`moonshine-streaming-small-en`** | 4.2% | 20.0% | 16.9% | **13.7%** | — | 49.2 / 99.3 | 0.1126 | **462.0** / 697.5 MB |
+| **`parakeet-realtime-eou-120m`** (`FluidAudio`) | 10.2% | 24.6% | 23.7% | **19.5%** | — | **6.7 / 8.5** | 0.0860 | **254.9 / 441.3 MB** |
+| **`apple-speech-analyzer`** (macOS 26.6.2) | 16.5% | 12.7% | 31.6% | **20.3%** | — | 101.5 / 165.6 | 0.0218 | **— / 22.8 MB** (app RSS) |
+| **`moonshine-streaming-tiny-en`** | 8.4% | 30.2% | 24.0% | **20.9%** | — | 24.2 / 44.8 | 0.0622 | **292.0 / 360.8 MB** |
+| **`sherpa-zipformer-bilingual-zh-en`** | 18.2% | 97.4% | 53.6% | **56.4%** | **66.7%** | 23.2 / 29.0 | 0.0336 | **263.0 / 479.4 MB** |
+
+*\*`sensevoice-small` stays at `348 MB` `phys_footprint` on `<=6 s` dictation clips via direct `onnxruntime`; across 10–15 s clips in `sherpa-onnx`, the BFCArena grows to `628 MB`.*
+
+### Key Real-Speech Takeaways
+- **#1 Overall English ASR (`<500 MB`):** **`parakeet-redux-coreml` (`.cpuAndGPU`)** leads every single English split (**8.1% EN Macro WER** — `2.4%` LibriSpeech Other, `9.9%` AMI, `11.9%` Earnings22), at `70.6 ms` p50 (`68×` real-time) and only **`286.8 MB` `phys_footprint`** (`386 MB` Peak RSS).
+- **#1 Bilingual (EN+中文) & #2 Overall English:** **`sensevoice-small`** achieves **10.2% EN Macro WER** (beating Moonshine Small/Medium and Apple SpeechAnalyzer on real English!) and **21.6% MER on `CAiRE/ASCEND`** — **3.1× better** than `sherpa-zipformer-bilingual-zh-en` (`66.7%` MER) at `47.1 ms` p50 (`83×` real-time).
+- **Best Streaming English (`<500 MB`):** **`moonshine-streaming-small-en`** (`13.7%` EN Macro WER, `49.2 ms` p50, `462 MB`) for accuracy, or **`parakeet-realtime-eou-120m`** (`19.5%` WER, **`6.7 ms`** finalize, `255 MB`) for ultra-low-latency streaming. **`apple-speech-analyzer`** remains unbeatable for zero-download / `23 MB` in-app RAM and is strong on conversational speech (`12.7%` AMI), though weaker on dense domain jargon (`31.6%` Earnings22).
+
+---
+
+## 1b. Synthetic & Stress-Test ASR Comparison (11 Clean + Noisy 12 dB + 35.5 s Long-Form)
 
 | Model ID | Source / Runtime | Download (MB) | `phys_footprint` (MB) | Peak RSS (MB) | TTFT p50 (ms) | Finish / Utt. p50 / p95 (ms) | RTF | Clean EN WER | Clean ZH-EN WER | Noisy 12 dB WER | 35.5 s Long-Form WER (ms / RTF) |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
@@ -84,9 +113,38 @@ Every proposed RAM mitigation was tested in isolated subprocesses before encodin
 | **`s1-mini-q4`** (`llama.cpp`) | `n_ctx = 512`, `type_k/v = Q8_0`, `flash_attn`, `use_mmap = true` | 338 MB / 758 MB | **255 MB / 683 MB** (**−25%**) | Cold load `327 ms -> 146 ms` (2.2× faster) | **KEEP** |
 | **`spokenly-cleanup-1`** (`llama.cpp`) | `n_ctx = 512`, `type_k/v = Q8_0`, `flash_attn`, `use_mmap = true` | 335 MB / 901 MB | **256 MB / 832 MB** (**−24%**) | Cold load `374 ms -> 155 ms` (2.4× faster) | **KEEP** |
 | **`flowscribe-350m-q4`** (`llama.cpp`) | `n_ctx = 512`, `type_k/v = Q8_0`, `flash_attn`, `use_mmap = true` | 230 MB / 416 MB | **226 MB / 415 MB** | Cold load `244 ms -> 111 ms` (2.2× faster); `96.8 ms` p50 | **KEEP** |
-| **`phonon-2.5-en`** (`fermion` MLX) | `mx.set_cache_limit(64 MB)` + `mx.clear_cache()` | 3,761 MB / 2,662 MB | **2,249 MB / 2,112 MB** (**−40%**) | `32.7 ms` p50 | **KEEP** (still `>500 MB` due to `1.24 GB` unpacked MLX tensors) |
+| **`phonon-2.5-en`** (`fermion` MLX) | `mx.set_cache_limit(64 MB)` + `mx.clear_cache()` | 3,761 MB / 2,662 MB | **2,249 MB / 2,112 MB** (**−40%**) | `32.7 ms` p50 | **EXCLUDED** from product catalog (`>2 GB` MLX footprint due to `1.24 GB` unpacked tensors) |
 | `llama.cpp` `use_mmap = false` | Disabling `mmap` with Metal offload | 230 MB / 416 MB | **495 MB / 475 MB** (**+115% WORSE!**) | — | **REJECT** — Apple Silicon unified memory relies on zero-copy `mmap` |
 | `onnxruntime` `no_arena` / `shrink` | Disabling `BFCArena` / per-run shrink on 3–6 s clips | 348 MB (SenseVoice) / 382 MB (Moonshine) | **395–451 MB** (**WORSE** + slower) | `+15–19 ms` slower | **REJECT** — keep default `BFCArena` + cap segment length to `<=15 s` |
+
+---
+
+## 5. Opt-In Cloud Boost Cleanup Benchmark (OpenRouter, 11 Models)
+
+Evaluated on the exact same 20-case dictation cleanup & contextual rewrite suite (`chat`, `email`, `code`, `self-corr`, `bilingual` EN+中文 + question-guard traps) to quantify the quality vs. latency trade-off of optional cloud text cleanup (audio always stays local):
+
+| Model | Mode / Provider | TTFT p50 | Total p50 / p95 | ALL Exact / Norm ZER | EN Norm ZER | ZH-EN Norm ZER | MC | No-Halluc | Avg WER | Est. Price (in / out per 1M) |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| **`google/gemma-4-26b-a4b-it`** ★ | **Cloud (Keep-Alive: CoreWeave/NextBit)** | **323 ms** | **373 / 558 ms** | **55.0% / 90.0%** | **87.5%** | **100.0%** | **100%** | **100%** | **1.0%** | **\$0.033 / \$0.12** |
+| **`anthropic/claude-haiku-4.5`** | Cloud (Anthropic, cold TLS) | 947 ms | 1,059 / 1,391 ms | **60.0% / 85.0%** | 81.2% | **100.0%** | **100%** | **100%** | 3.9% | \$1.00 / \$5.00 |
+| **`openai/gpt-4.1-nano`** | Cloud (Azure, cold TLS) | 1,214 ms | 1,364 / 1,835 ms | 30.0% / 85.0% | **87.5%** | 75.0% | 95% | 95% | 5.1% | \$0.10 / \$0.40 |
+| **`mistralai/mistral-small-2603`** | Cloud (Mistral, cold TLS) | 1,175 ms | 1,294 / 1,721 ms | **65.0%** / 80.0% | 81.2% | 75.0% | 95% | 95% | 4.3% | \$0.15 / \$0.60 |
+| **`google/gemini-2.5-flash-lite`** | Cloud (Google AI Studio, cold TLS) | 868 ms | 982 / 1,621 ms | 40.0% / 80.0% | **87.5%** | 50.0% | 90% | **100%** | 11.5% | \$0.10 / \$0.40 |
+| **`meta-llama/llama-4-scout`** | Cloud (DeepInfra, cold TLS; 6× 429s) | 796 ms | 1,048 / 1,323 ms | 57.1% / 78.6% | 81.8% | 66.7% | **100%** | **100%** | 2.4% | \$0.10 / \$0.30 |
+| **`thinkingmachines/inkling-2-mini`** | Cloud (Inferact/PrimeIntellect, cold TLS) | 839 ms | 895 / 1,047 ms | 45.0% / 75.0% | 68.8% | **100.0%** | **100%** | **100%** | 8.6% | **\$0.025 / \$0.10** |
+| **`openai/gpt-oss-120b`** | Cloud (Keep-Alive: Cerebras) | 402 ms | **409 / 573 ms** | 35.0% / 70.0% | 75.0% | 50.0% | 85% | 85% | 17.4% | \$0.09 / \$0.36 |
+| **`qwen/qwen3-30b-a3b`** | Cloud (DeepInfra, cold TLS) | 774 ms | 836 / 1,155 ms | 25.0% / 70.0% | 81.2% | 25.0% | 90% | **100%** | 17.3% | \$0.12 / \$0.50 |
+| **`meta-llama/llama-3.3-70b-instruct`** | Cloud (CoreWeave, cold TLS) | 689 ms | 822 / 1,050 ms | 15.0% / 60.0% | 68.8% | 25.0% | 90% | 95% | 13.2% | \$0.59 / \$0.79 |
+| `thinkingmachines/inkling-2-small` | Cloud (Keep-Alive: Cerebras/Together) | 1,379 ms | 1,379 / 1,576 ms | 0.0% / 5.0%\* | 6.2%\* | 0.0%\* | 5%\* | 5%\* | 95.0%\* | \$0.19 / \$1.50 |
+| **`flowscribe-350m-q4`** *(Local ref)* | **Local M4 Pro Metal (226 MB RAM)** | **29 ms** | **97 / 129 ms** | 25.0% / 70.0% | **87.5%** | 0.0% | 90% | **100%** | 32.9% | **\$0** |
+| **`spokenly-cleanup-1`** *(Local ref)* | **Local M4 Pro Metal (256 MB RAM)** | **23 ms** | **69 / 100 ms** | 15.0% / 55.0% | 50.0% | 75.0% | 80% | 90% | 21.7% | **\$0** |
+
+*\*`inkling-2-small` rejected `reasoning.effort = "none"` (HTTP 400) and spent the 160-token budget on internal thinking tokens without emitting final text.*
+
+### Key Cloud Boost Takeaways
+- **Best opt-in Cloud Boost model:** **`google/gemma-4-26b-a4b-it`** — **90.0% ALL Norm ZER** (**87.5% EN + 100% ZH-EN**), **55.0% Exact ZER** (`2.2×` local), **1.0% Avg WER**, **100% MC / No-Halluc**, and **373 ms p50** over HTTP keep-alive (~**\$0.008 per 1,000 dictations**).
+- **Keep-Alive matters:** Persistent HTTP keep-alive cut `gemma-4-26b-a4b-it` latency from `803 ms` (cold TLS) to `373 ms` p50 — giving ~**444 ms** total release-to-paste when paired with local `parakeet-redux-coreml` (`71 ms`).
+- **Local default stays undefeated on speed & privacy:** `flowscribe-350m-q4` (`97 ms` p50, `87.5%` EN Norm ZER) remains the best default for instant, private English dictation; `gemma-4-26b-a4b-it` is ideal as the opt-in Cloud Boost escalation target for bilingual EN+中文 or low-confidence/complex rewrites.
 
 ---
 

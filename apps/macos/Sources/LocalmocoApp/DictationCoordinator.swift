@@ -37,6 +37,7 @@ final class DictationCoordinator {
 
     private var hudPanel: FloatingPillPanel?
     private var activeContext: LocalAppContext?
+    private var activeIsBlocked: Bool = false
     private var sessionStartDate: Date?
     private var activeCaptureGeneration: UInt64?
     private var activeSpeechGeneration: UInt64?
@@ -46,7 +47,8 @@ final class DictationCoordinator {
     private var sessionTask: Task<Void, Never>?
     private var idleUnloadTask: Task<Void, Never>?
 
-    private static let idleUnloadDelaySeconds: Int = 15 * 60
+    /// Matches `RuntimeMemoryConfig.default().idle_unload_secs` (5 min) in `localmoco-core`.
+    private static let idleUnloadDelaySeconds: Int = 5 * 60
 
     init(
         appState: LocalmocoAppState,
@@ -59,11 +61,6 @@ final class DictationCoordinator {
 
         permissions.onDidBecomeActive = { [weak self] in
             _ = self?.startHotkeyMonitoring()
-        }
-
-        audioCapture.onAmplitude = { [weak self] generation, amplitude in
-            guard let self, self.activeCaptureGeneration == generation else { return }
-            self.appState.liveAmplitude = amplitude
         }
 
         speechEngine.onPartial = { [weak self] generation, partialText in
@@ -146,29 +143,17 @@ final class DictationCoordinator {
         cancelModernSpeech()
         activeSpeechGeneration = nil
         activeSpeechUsesModernAnalyzer = false
+        activeIsBlocked = false
         activeSessionID &+= 1
         let currentSessionID = activeSessionID
-
-        let context = ActiveAppContextReader.captureSnapshot(
-            includeSurroundingText: appState.surroundingCaretContext,
-            includeWindowTitle: appState.ideSymbolHints
-        )
         let languageMode = appState.languageMode
-        activeContext = context
         sessionStartDate = Date()
 
-        let isBlocked = appState.isAppBlocked(bundleID: context.appID)
-        if isBlocked {
-            appState.hudState = .privacyLocked(appName: context.appName)
-        } else {
-            appState.hudState = .listening(elapsedSeconds: 0.0, appName: context.appName)
-        }
-        showHUD(autoDismiss: nil)
-
-        // Start on-device streaming ASR: prefer macOS 26+ SpeechAnalyzer when its asset is
-        // installed, falling back seamlessly to SFSpeechRecognizer.
+        // Start on-device streaming ASR and live mic capture FIRST so slow AX IPC in
+        // Electron apps (Cursor, Slack, Chrome) never clips the user's first spoken syllable.
         audioCapture.onAudioBuffer = nil
         audioCapture.onSamples16k = nil
+        var retainSamples16k = true
         if customBackend == nil {
             if let modernGen = startModernSpeechIfReady(languageMode: languageMode) {
                 activeSpeechGeneration = modernGen
@@ -183,6 +168,8 @@ final class DictationCoordinator {
             } else if let speechGen = try? speechEngine.start(languageMode: languageMode) {
                 activeSpeechGeneration = speechGen
                 activeSpeechUsesModernAnalyzer = false
+                // Legacy SFSpeechRecognizer consumes live buffers directly; no 16 kHz copy needed.
+                retainSamples16k = false
                 let engine = self.speechEngine
                 audioCapture.onAudioBuffer = { buffer in
                     engine.append(buffer: buffer, generation: speechGen)
@@ -190,13 +177,30 @@ final class DictationCoordinator {
             }
         }
 
+        let captureGen: UInt64
         do {
-            activeCaptureGeneration = try audioCapture.start()
+            captureGen = try audioCapture.start(retainSamples16k: retainSamples16k)
+            activeCaptureGeneration = captureGen
         } catch {
             hotkeyMonitor.resetSessionState()
             cancelDictation()
             return
         }
+
+        let context = ActiveAppContextReader.captureSnapshot(
+            includeSurroundingText: appState.surroundingCaretContext,
+            includeWindowTitle: appState.ideSymbolHints
+        )
+        activeContext = context
+
+        let isBlocked = appState.isAppBlocked(bundleID: context.appID)
+        activeIsBlocked = isBlocked
+        if isBlocked {
+            appState.hudState = .privacyLocked(appName: context.appName)
+        } else {
+            appState.hudState = .listening(elapsedSeconds: 0.0, appName: context.appName)
+        }
+        showHUD(autoDismiss: nil)
 
         if customBackend == nil && activeSpeechGeneration == nil {
             let coreSession = self.coreSession
@@ -224,9 +228,7 @@ final class DictationCoordinator {
             }
         }
 
-        if !isBlocked {
-            startElapsedTicker(appName: context.appName)
-        }
+        startHUDTicker(appName: context.appName, captureGeneration: captureGen, isBlocked: isBlocked)
     }
 
     private func finishDictation() {
@@ -236,7 +238,7 @@ final class DictationCoordinator {
         audioCapture.onAudioBuffer = nil
         audioCapture.onSamples16k = nil
 
-        let samples = audioCapture.stopAndDrainSamples()
+        let (samples, hadAudio) = audioCapture.stopAndDrainSamples()
         let context = activeContext ?? LocalAppContext(
             processID: 0,
             appID: "",
@@ -250,10 +252,11 @@ final class DictationCoordinator {
         activeSpeechGeneration = nil
         activeSpeechUsesModernAnalyzer = false
         activeContext = nil
+        activeIsBlocked = false
         appState.liveAmplitude = 0.0
 
         let previousStartTask = sessionTask
-        guard !samples.isEmpty else {
+        guard hadAudio else {
             speechEngine.cancel()
             cancelModernSpeech()
             let coreSession = self.coreSession
@@ -414,6 +417,7 @@ final class DictationCoordinator {
         activeCaptureGeneration = nil
         activeSpeechGeneration = nil
         activeSpeechUsesModernAnalyzer = false
+        activeIsBlocked = false
         audioCapture.onAudioBuffer = nil
         audioCapture.onSamples16k = nil
         elapsedTimerTask?.cancel()
@@ -441,7 +445,7 @@ final class DictationCoordinator {
     }
 
     private func updateHUDPartial(_ partialText: String, context: LocalAppContext) {
-        if !appState.isAppBlocked(bundleID: context.appID) {
+        if !activeIsBlocked {
             appState.hudState = .streaming(partialText: partialText, appName: context.appName)
             if appState.isHUDVisible {
                 hudPanel?.show(placement: appState.hudPlacement)
@@ -475,17 +479,26 @@ final class DictationCoordinator {
         #endif
     }
 
-    private func startElapsedTicker(appName: String) {
+    private func startHUDTicker(appName: String, captureGeneration: UInt64, isBlocked: Bool) {
         elapsedTimerTask?.cancel()
         elapsedTimerTask = Task { [weak self] in
+            var tick: UInt64 = 0
             while !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(100))
-                guard let self, !Task.isCancelled, let start = self.sessionStartDate else { break }
-                if case .listening = self.appState.hudState {
-                    self.appState.hudState = .listening(
-                        elapsedSeconds: Date().timeIntervalSince(start),
-                        appName: appName
-                    )
+                try? await Task.sleep(for: .milliseconds(33))
+                guard let self, !Task.isCancelled, self.activeCaptureGeneration == captureGeneration else {
+                    break
+                }
+                if let amplitude = self.audioCapture.currentAmplitude(for: captureGeneration) {
+                    self.appState.liveAmplitude = amplitude
+                }
+                tick &+= 1
+                if !isBlocked && tick % 3 == 0, let start = self.sessionStartDate {
+                    if case .listening = self.appState.hudState {
+                        self.appState.hudState = .listening(
+                            elapsedSeconds: Date().timeIntervalSince(start),
+                            appName: appName
+                        )
+                    }
                 }
             }
         }

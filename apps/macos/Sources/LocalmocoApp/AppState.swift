@@ -182,6 +182,7 @@ struct TranscriptHistoryItem: Identifiable, Codable, Sendable {
 final class LocalmocoAppState {
     @ObservationIgnored private let store: LocalmocoStore
     @ObservationIgnored private var isHydrating: Bool = false
+    @ObservationIgnored private var pendingPersistTask: Task<Void, Never>?
 
     // Visual theme & HUD
     var finish: SteelFinish = .brushedSteel { didSet { persistIfReady() } }
@@ -303,7 +304,7 @@ final class LocalmocoAppState {
             name: "Moonshine Streaming Small",
             languageTag: .englishOnly,
             paramLabel: "123M",
-            sizeLabel: "170 MB",
+            sizeLabel: "142 MB",
             runtimeLabel: "ONNX INT8",
             licenseLabel: "MIT"
         ),
@@ -636,6 +637,11 @@ final class LocalmocoAppState {
 
     private func persistIfReady() {
         guard !isHydrating else { return }
-        store.saveAsync(makePersistedSnapshot())
+        pendingPersistTask?.cancel()
+        pendingPersistTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(250))
+            guard let self, !Task.isCancelled else { return }
+            self.store.saveAsync(self.makePersistedSnapshot())
+        }
     }
 }

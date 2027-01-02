@@ -118,6 +118,7 @@ pub struct FrameChunker {
     frame_samples: usize,
     sample_rate_hz: u32,
     buffer: Vec<f32>,
+    read_pos: usize,
 }
 
 impl FrameChunker {
@@ -131,20 +132,66 @@ impl FrameChunker {
             frame_samples,
             sample_rate_hz,
             buffer: Vec::with_capacity(frame_samples * 2),
+            read_pos: 0,
         }
+    }
+
+    #[inline]
+    fn buffered_len(&self) -> usize {
+        self.buffer.len() - self.read_pos
+    }
+
+    #[inline]
+    fn maybe_compact(&mut self) {
+        if self.read_pos == self.buffer.len() {
+            self.buffer.clear();
+            self.read_pos = 0;
+        } else if self.read_pos >= self.frame_samples * 4 {
+            self.buffer.drain(..self.read_pos);
+            self.read_pos = 0;
+        }
+    }
+
+    /// Zero-allocation hot path: appends incoming PCM samples and invokes `on_frame`
+    /// with each complete fixed-size slice without allocating per-frame `Vec<f32>`s
+    /// or shifting the remainder on every frame.
+    pub fn push_samples_with<F>(&mut self, samples: &[f32], mut on_frame: F)
+    where
+        F: FnMut(&[f32]),
+    {
+        // Fast path: if no buffered tail exists, slice directly from `samples` with zero copy.
+        let mut offset = 0;
+        if self.buffered_len() == 0 {
+            while samples.len().saturating_sub(offset) >= self.frame_samples {
+                on_frame(&samples[offset..offset + self.frame_samples]);
+                offset += self.frame_samples;
+            }
+            if offset < samples.len() {
+                self.buffer.extend_from_slice(&samples[offset..]);
+            }
+            return;
+        }
+
+        self.buffer.extend_from_slice(samples);
+        while self.buffered_len() >= self.frame_samples {
+            let end = self.read_pos + self.frame_samples;
+            on_frame(&self.buffer[self.read_pos..end]);
+            self.read_pos = end;
+        }
+        self.maybe_compact();
     }
 
     /// Appends incoming PCM samples and drains every complete fixed-size frame.
     pub fn push_samples(&mut self, samples: &[f32]) -> Vec<AudioFrame> {
-        self.buffer.extend_from_slice(samples);
-        let mut frames = Vec::new();
-        while self.buffer.len() >= self.frame_samples {
-            let chunk: Vec<f32> = self.buffer.drain(..self.frame_samples).collect();
+        let mut frames =
+            Vec::with_capacity((self.buffered_len() + samples.len()) / self.frame_samples);
+        let sample_rate_hz = self.sample_rate_hz;
+        self.push_samples_with(samples, |slice| {
             frames.push(AudioFrame {
-                samples: chunk,
-                sample_rate_hz: self.sample_rate_hz,
+                samples: slice.to_vec(),
+                sample_rate_hz,
             });
-        }
+        });
         frames
     }
 
@@ -154,9 +201,12 @@ impl FrameChunker {
     /// remaining slice elements unconsumed so callers can stop cleanly at a turn boundary.
     /// Returns `(None, samples.len())` when fewer than a full frame are available in total.
     pub fn push_until_frame(&mut self, samples: &[f32]) -> (Option<AudioFrame>, usize) {
-        let needed = self.frame_samples.saturating_sub(self.buffer.len());
+        let needed = self.frame_samples.saturating_sub(self.buffered_len());
         if needed == 0 {
-            let chunk: Vec<f32> = self.buffer.drain(..self.frame_samples).collect();
+            let end = self.read_pos + self.frame_samples;
+            let chunk = self.buffer[self.read_pos..end].to_vec();
+            self.read_pos = end;
+            self.maybe_compact();
             return (
                 Some(AudioFrame {
                     samples: chunk,
@@ -167,8 +217,11 @@ impl FrameChunker {
         }
         let take = samples.len().min(needed);
         self.buffer.extend_from_slice(&samples[..take]);
-        if self.buffer.len() >= self.frame_samples {
-            let chunk: Vec<f32> = self.buffer.drain(..self.frame_samples).collect();
+        if self.buffered_len() >= self.frame_samples {
+            let end = self.read_pos + self.frame_samples;
+            let chunk = self.buffer[self.read_pos..end].to_vec();
+            self.read_pos = end;
+            self.maybe_compact();
             (
                 Some(AudioFrame {
                     samples: chunk,
@@ -183,10 +236,19 @@ impl FrameChunker {
 
     /// Flushes any remaining tail samples on hotkey release, returning `None` if empty.
     pub fn flush(&mut self) -> Option<AudioFrame> {
-        if self.buffer.is_empty() {
+        if self.buffered_len() == 0 {
+            self.buffer.clear();
+            self.read_pos = 0;
             return None;
         }
-        let samples = std::mem::take(&mut self.buffer);
+        let samples = if self.read_pos == 0 {
+            std::mem::take(&mut self.buffer)
+        } else {
+            let tail = self.buffer[self.read_pos..].to_vec();
+            self.buffer.clear();
+            self.read_pos = 0;
+            tail
+        };
         Some(AudioFrame {
             samples,
             sample_rate_hz: self.sample_rate_hz,
@@ -537,6 +599,26 @@ mod tests {
 
         let tail = chunker.flush().expect("40 tail samples remain");
         assert_eq!(tail.samples.len(), 40);
+        assert_eq!(chunker.flush(), None);
+    }
+
+    #[test]
+    fn chunker_push_samples_with_and_cursor_compaction_preserve_sample_order() {
+        let mut chunker = FrameChunker::new(16_000, 30); // 480 samples/frame
+        let input: Vec<f32> = (0_u16..5_000).map(f32::from).collect();
+        let mut observed = Vec::new();
+
+        // Feed irregular chunk sizes to exercise both direct-slice fast path and buffered compaction.
+        for slice in input.chunks(317) {
+            chunker.push_samples_with(slice, |frame| {
+                assert_eq!(frame.len(), 480);
+                observed.extend_from_slice(frame);
+            });
+        }
+        if let Some(tail) = chunker.flush() {
+            observed.extend_from_slice(&tail.samples);
+        }
+        assert_eq!(observed, input);
         assert_eq!(chunker.flush(), None);
     }
 

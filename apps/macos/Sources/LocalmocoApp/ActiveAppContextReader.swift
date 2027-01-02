@@ -92,15 +92,10 @@ enum ActiveAppContextReader {
             return String(selected.prefix(maxSurroundingChars))
         }
 
-        var fullValue: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(focused, kAXValueAttribute as CFString, &fullValue) == .success,
-              let full = fullValue as? String,
-              !full.isEmpty
-        else {
-            return nil
-        }
-
-        // Slice up to `maxSurroundingChars` before the active caret when `kAXSelectedTextRangeAttribute` is available.
+        // Fast path: query the caret range first and request only the `maxSurroundingChars` window
+        // before the caret via `kAXStringForRangeParameterizedAttribute` so we avoid copying
+        // multi-megabyte documents across AX IPC in editors like Cursor, VS Code, or Chrome.
+        var caretRange: CFRange?
         var rangeRef: CFTypeRef?
         if AXUIElementCopyAttributeValue(focused, kAXSelectedTextRangeAttribute as CFString, &rangeRef) == .success,
            let axVal = rangeRef,
@@ -109,18 +104,46 @@ enum ActiveAppContextReader {
             let typedVal = unsafeDowncast(axVal as AnyObject, to: AXValue.self)
             var cfRange = CFRange(location: 0, length: 0)
             if AXValueGetValue(typedVal, .cfRange, &cfRange), cfRange.location >= 0 {
-                let utf16 = full.utf16
-                let caret = min(cfRange.location, utf16.count)
-                if caret == 0 {
+                if cfRange.location == 0 {
                     // Valid empty prefix at the start of the document; do not fall through to document tail.
                     return nil
                 }
-                let startOffset = max(0, caret - maxSurroundingChars)
-                let startIdx = utf16.index(utf16.startIndex, offsetBy: startOffset)
-                let endIdx = utf16.index(utf16.startIndex, offsetBy: caret)
-                let snippet = String(full[startIdx..<endIdx])
-                return snippet.isEmpty ? nil : snippet
+                caretRange = cfRange
+                let startOffset = max(0, cfRange.location - maxSurroundingChars)
+                var windowRange = CFRange(location: startOffset, length: cfRange.location - startOffset)
+                if let rangeParam = AXValueCreate(.cfRange, &windowRange) {
+                    var snippetRef: CFTypeRef?
+                    if AXUIElementCopyParameterizedAttributeValue(
+                        focused,
+                        kAXStringForRangeParameterizedAttribute as CFString,
+                        rangeParam,
+                        &snippetRef
+                    ) == .success,
+                       let snippet = snippetRef as? String
+                    {
+                        return snippet.isEmpty ? nil : snippet
+                    }
+                }
             }
+        }
+
+        // Fallback for apps that do not implement `kAXStringForRangeParameterizedAttribute`.
+        var fullValue: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(focused, kAXValueAttribute as CFString, &fullValue) == .success,
+              let full = fullValue as? String,
+              !full.isEmpty
+        else {
+            return nil
+        }
+
+        if let cfRange = caretRange {
+            let utf16 = full.utf16
+            let caret = min(cfRange.location, utf16.count)
+            let startOffset = max(0, caret - maxSurroundingChars)
+            let startIdx = utf16.index(utf16.startIndex, offsetBy: startOffset)
+            let endIdx = utf16.index(utf16.startIndex, offsetBy: caret)
+            let snippet = String(full[startIdx..<endIdx])
+            return snippet.isEmpty ? nil : snippet
         }
 
         return String(full.suffix(maxSurroundingChars))

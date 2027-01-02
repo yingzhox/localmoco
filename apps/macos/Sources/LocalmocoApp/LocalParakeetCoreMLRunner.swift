@@ -524,6 +524,9 @@ actor LocalParakeetCoreMLRunner {
         } else {
             merged = LocalmocoCore.mergeBoundedChunkTranscripts(boundedChunks)
         }
+        guard !merged.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return nil
+        }
 
         let avgConfidence: Float
         if probCount > 0 {

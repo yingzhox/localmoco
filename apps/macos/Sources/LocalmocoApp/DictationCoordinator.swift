@@ -325,7 +325,9 @@ final class DictationCoordinator {
             } else if usedParakeetCoreML || speechGen != nil {
                 let speechOut: SpeechRecognitionOutput?
                 if usedParakeetCoreML {
-                    if let parakeetOut = await parakeetRunner.transcribe(samples16k: samples) {
+                    if let parakeetOut = await parakeetRunner.transcribe(samples16k: samples),
+                       !parakeetOut.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    {
                         speechOut = SpeechRecognitionOutput(
                             text: parakeetOut.text,
                             confidence: parakeetOut.confidence,

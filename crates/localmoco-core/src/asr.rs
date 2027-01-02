@@ -142,22 +142,26 @@ pub fn merge_bounded_chunk_transcripts(chunks: &[BoundedChunkTranscript]) -> Str
 
         // First try an exact suffix/prefix match within the overlap bounds.
         let exact_max = prev_limit.min(next_limit).min(8);
-        let mut best: Option<(usize, usize, usize)> = None; // (anchor_len, trim_prev, trim_next)
+        // (anchor_len, drop_prev, skip_next)
+        let mut best: Option<(usize, bool, usize)> = None;
         for k in (1..=exact_max).rev() {
             let suffix = &merged_words[merged_words.len() - k..];
             let prefix = &next_words[..k];
             if words_match_overlap(suffix, prefix) {
-                best = Some((k, 0, 0));
+                best = Some((k, false, k));
                 break;
             }
         }
 
         // If no exact edge match succeeded (e.g. a window boundary cut a word into a partial
-        // token at the end of chunk `i` or start of chunk `i+1`), allow trimming at most one
-        // partial edge word on either side provided:
-        // 1. At least 2 anchor words match inside the shared overlap interval, AND
-        // 2. Each trimmed edge token is confirmed to be a prefix/suffix fragment of the
-        //    corresponding full word on the other side (so complete words are never discarded).
+        // token at the end of chunk `i` or start of chunk `i+1`, or one window heard an extra
+        // trailing word right before the cut), search with up to 1 offset word on either edge
+        // when >=2 anchor words match inside the shared overlap interval:
+        // - Only drop a trailing edge word from `merged_words` when it is confirmed to be a
+        //   prefix fragment of the next word in `next_words`; otherwise retain it while still
+        //   deduplicating the confirmed matching prefix from `next_words`.
+        // - Only drop a leading edge word from `next_words` when it is confirmed to be a
+        //   suffix fragment of the preceding word in `merged_words`.
         if best.is_none() {
             for (trim_prev, trim_next) in [(1usize, 0usize), (0, 1), (1, 1)] {
                 if prev_limit <= trim_prev || next_limit <= trim_next {
@@ -171,18 +175,6 @@ pub fn merge_bounded_chunk_transcripts(chunks: &[BoundedChunkTranscript]) -> Str
                     if !words_match_overlap(suffix, prefix) {
                         continue;
                     }
-                    if trim_prev == 1 {
-                        let trimmed_prev = normalized_overlap_word(&merged_words[prev_end]);
-                        let Some(full_next) = next_words.get(trim_next + k) else {
-                            continue;
-                        };
-                        let normalized_full_next = normalized_overlap_word(full_next);
-                        if trimmed_prev.is_empty()
-                            || !normalized_full_next.starts_with(&trimmed_prev)
-                        {
-                            continue;
-                        }
-                    }
                     if trim_next == 1 {
                         let trimmed_next = normalized_overlap_word(next_words[0]);
                         if prev_end <= k {
@@ -195,7 +187,16 @@ pub fn merge_bounded_chunk_transcripts(chunks: &[BoundedChunkTranscript]) -> Str
                             continue;
                         }
                     }
-                    let candidate = (k, trim_prev, trim_next);
+                    let drop_prev = if trim_prev == 1 {
+                        let trimmed_prev = normalized_overlap_word(&merged_words[prev_end]);
+                        next_words.get(trim_next + k).is_some_and(|full_next| {
+                            !trimmed_prev.is_empty()
+                                && normalized_overlap_word(full_next).starts_with(&trimmed_prev)
+                        })
+                    } else {
+                        false
+                    };
+                    let candidate = (k, drop_prev, trim_next + k);
                     if best.is_none_or(|cur| candidate.0 > cur.0) {
                         best = Some(candidate);
                     }
@@ -204,11 +205,10 @@ pub fn merge_bounded_chunk_transcripts(chunks: &[BoundedChunkTranscript]) -> Str
             }
         }
 
-        if let Some((anchor_len, trim_prev, trim_next)) = best {
-            if trim_prev > 0 {
-                merged_words.truncate(merged_words.len() - trim_prev);
+        if let Some((_, drop_prev, skip_next)) = best {
+            if drop_prev {
+                merged_words.pop();
             }
-            let skip_next = trim_next + anchor_len;
             merged_words.extend(next_words[skip_next..].iter().map(|w| (*w).to_string()));
         } else {
             merged_words.extend(next_words.into_iter().map(str::to_string));
@@ -440,7 +440,8 @@ mod tests {
             "Please review the document tomorrow"
         );
 
-        // 4. Non-fragment unmatched edge word must NOT be discarded even with >=2 matching neighbors.
+        // 4. Non-fragment unmatched edge word is retained while still deduplicating the confirmed
+        //    matching overlap prefix from the second window.
         let complete_unmatched_word = [
             BoundedChunkTranscript {
                 text: "Lock the front door now".to_string(),
@@ -455,7 +456,7 @@ mod tests {
         ];
         assert_eq!(
             merge_bounded_chunk_transcripts(&complete_unmatched_word),
-            "Lock the front door now the front door before leaving"
+            "Lock the front door now before leaving"
         );
 
         // 5. Empty middle window resets overlap so non-adjacent chunks are never merged.

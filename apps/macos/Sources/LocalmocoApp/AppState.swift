@@ -86,6 +86,8 @@ struct ModelOption: Identifiable, Sendable {
     let runtimeLabel: String
     let latencyLabel: String
     let licenseLabel: String
+    /// Whether this model's runtime is wired into live dictation today (`false` = cache-only download).
+    let isLiveRuntimeAvailable: Bool
     let metrics: ModelMetrics?
 
     /// Hydrates active RAM, typical latency, and benchmark metrics directly from `localmoco-core`
@@ -98,6 +100,7 @@ struct ModelOption: Identifiable, Sendable {
         sizeLabel: String,
         runtimeLabel: String,
         licenseLabel: String,
+        isLiveRuntimeAvailable: Bool = false,
         latencyLabelOverride: String? = nil
     ) {
         self.id = id
@@ -107,6 +110,7 @@ struct ModelOption: Identifiable, Sendable {
         self.sizeLabel = sizeLabel
         self.runtimeLabel = runtimeLabel
         self.licenseLabel = licenseLabel
+        self.isLiveRuntimeAvailable = isLiveRuntimeAvailable
 
         if let snapshot = LocalmocoCore.modelMetrics(modelID: id) {
             self.ramMB = snapshot.activeRamMB
@@ -268,8 +272,27 @@ final class LocalmocoAppState {
 
     // Models (metrics hydrated from `crates/localmoco-core/src/models.rs` via `localmoco-ffi`)
     var selectedAsrModelID: String = "apple-speech-analyzer"
-    var selectedCleanupModelID: String = "flowscribe-350m-q4"
+    var selectedCleanupModelID: String = "rules-only"
     var keepCleanupWarm: Bool = true
+
+    /// Previously selectable/downloadable catalog IDs omitted from the curated picker.
+    /// Inspected during cache refresh so users who downloaded them earlier still get an in-app Remove action.
+    struct LegacyModelEntry: Identifiable, Sendable {
+        let id: String
+        let name: String
+    }
+
+    let legacyCatalogModels: [LegacyModelEntry] = [
+        LegacyModelEntry(id: "qwen3-0.6b-q4", name: "Qwen 3 0.6B (Q4)"),
+        LegacyModelEntry(id: "lfm2-700m-q4", name: "Liquid LFM2 700M (Q4)"),
+        LegacyModelEntry(id: "qwen35-0.8b-q4", name: "Qwen 3.5 0.8B (Q4)"),
+        LegacyModelEntry(id: "gemma4-e2b-q4", name: "Gemma 4 E2B (Q4)"),
+        LegacyModelEntry(id: "moonshine-v2-en-onnx", name: "Moonshine v2 Medium"),
+        LegacyModelEntry(id: "sherpa-zipformer-bilingual-zh-en", name: "Zipformer Bilingual (EN + 中文)"),
+        LegacyModelEntry(id: "parakeet-realtime-eou-120m", name: "Parakeet Realtime EOU"),
+        LegacyModelEntry(id: "voxnexus-asr-en-24m", name: "VoxNexus-ASR 24M"),
+        LegacyModelEntry(id: "qwen3-asr-streaming", name: "Qwen3-ASR 0.6B"),
+    ]
 
     let asrModels: [ModelOption] = [
         ModelOption(
@@ -279,7 +302,8 @@ final class LocalmocoAppState {
             paramLabel: "OS",
             sizeLabel: "0 MB",
             runtimeLabel: "Apple Silicon",
-            licenseLabel: "Apple OS"
+            licenseLabel: "Apple OS",
+            isLiveRuntimeAvailable: true
         ),
         ModelOption(
             id: "parakeet-redux-coreml",
@@ -364,6 +388,7 @@ final class LocalmocoAppState {
             sizeLabel: "0 MB",
             runtimeLabel: "Deterministic",
             licenseLabel: "Apache-2.0",
+            isLiveRuntimeAvailable: true,
             latencyLabelOverride: "<1 ms"
         ),
     ]

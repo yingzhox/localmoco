@@ -166,7 +166,7 @@ pub fn build_cleanup_prompt_for_model(
         CleanupPromptFormat::GemmaTurn => build_gemma_turn_prompt(request),
         CleanupPromptFormat::StructuredJson => {
             let generic = build_cleanup_prompt(request);
-            let safe_user = neutralize_chat_control_tokens(&generic.user);
+            let safe_user = neutralize_chat_control_tokens(&generic.user, format);
             let rendered_completion = format!(
                 "<|im_start|>system\n{}<|im_end|>\n<|im_start|>user\n{safe_user}<|im_end|>\n<|im_start|>assistant\n",
                 generic.system
@@ -215,13 +215,14 @@ fn build_flowscribe_prompt(request: &CleanupRequest<'_>, tone: AppTone) -> Forma
     };
 
     let mut tags = format!("<engine=whisper> <level=clean> <app={app_tag}>");
-    // Skip any vocabulary hint containing FlowScribe tag delimiters rather than mutating its spelling.
+    // Skip any vocabulary hint containing FlowScribe tag delimiters rather than mutating its spelling,
+    // and cap at 24 usable hints after validation so skipped entries do not consume budget.
     let valid_vocab: Vec<&str> = request
         .context
         .vocabulary_hints
         .iter()
-        .take(24)
         .filter_map(|hint| valid_flowscribe_vocab_hint(hint))
+        .take(24)
         .collect();
     if !valid_vocab.is_empty() {
         let _ = write!(tags, " <vocab={}>", valid_vocab.join("; "));
@@ -230,7 +231,8 @@ fn build_flowscribe_prompt(request: &CleanupRequest<'_>, tone: AppTone) -> Forma
     // Prevent raw speech containing a literal `</text>` from prematurely closing the XML tag.
     let safe_text = request.raw_text.trim().replace("</text>", "< /text>");
     let user = format!("{tags}\n<text>{safe_text}</text>");
-    let safe_user_for_completion = neutralize_chat_control_tokens(&user);
+    let safe_user_for_completion =
+        neutralize_chat_control_tokens(&user, CleanupPromptFormat::FlowScribe);
     let rendered_completion = format!(
         "<|start_of_role|>system<|end_of_role|>{FLOWSCRIBE_SYSTEM_PROMPT}<|end_of_text|>\n\
          <|start_of_role|>user<|end_of_role|>{safe_user_for_completion}<|end_of_text|>\n\
@@ -261,7 +263,7 @@ fn build_spokenly_prompt(request: &CleanupRequest<'_>, tone: AppTone) -> Formatt
     };
     let inline_text = collapse_inline_whitespace(request.raw_text);
     let user = format!("app: {app_label}\ntone: {tone_label}\ntext: {inline_text}\nout:\n");
-    let rendered_completion = neutralize_chat_control_tokens(&user);
+    let rendered_completion = neutralize_chat_control_tokens(&user, CleanupPromptFormat::Spokenly);
 
     FormattedCleanupPrompt {
         format: CleanupPromptFormat::Spokenly,
@@ -296,7 +298,7 @@ fn build_s1_mini_prompt(request: &CleanupRequest<'_>, tone: AppTone) -> Formatte
         "[Styling: {styling}] [Structure: prose] [Context: {ctx}]\n{}",
         request.raw_text.trim()
     );
-    let safe_user = neutralize_chat_control_tokens(&user);
+    let safe_user = neutralize_chat_control_tokens(&user, CleanupPromptFormat::S1Mini);
     let rendered_completion = format!(
         "<|im_start|>system\n{S1_MINI_SYSTEM_PROMPT}<|im_end|>\n\
          <|im_start|>user\n{safe_user}<|im_end|>\n\
@@ -318,7 +320,7 @@ fn build_plain_chat_prompt(
     needs_qwen3_no_think: bool,
 ) -> FormattedCleanupPrompt {
     let user = request.raw_text.trim().to_string();
-    let safe_user = neutralize_chat_control_tokens(&user);
+    let safe_user = neutralize_chat_control_tokens(&user, CleanupPromptFormat::PlainChat);
     let assistant_prefill = if needs_qwen3_no_think {
         Some(QWEN3_NO_THINK_PREFILL)
     } else {
@@ -343,7 +345,7 @@ fn build_plain_chat_prompt(
 
 fn build_gemma_turn_prompt(request: &CleanupRequest<'_>) -> FormattedCleanupPrompt {
     let user = request.raw_text.trim().to_string();
-    let safe_user = neutralize_chat_control_tokens(&user);
+    let safe_user = neutralize_chat_control_tokens(&user, CleanupPromptFormat::GemmaTurn);
     let rendered_completion = format!(
         "<|turn>system\n{PLAIN_CLEANUP_SYSTEM_PROMPT}<turn|>\n\
          <|turn>user\n{safe_user}<turn|>\n\
@@ -375,11 +377,36 @@ fn valid_flowscribe_vocab_hint(raw: &str) -> Option<&str> {
     Some(trimmed)
 }
 
-/// Neutralizes special chat-control token delimiters (`<|` and `|>`) inside untrusted user text
+/// Neutralizes only complete model-specific chat-control tokens inside untrusted user text
 /// when rendering a single-string raw completion prompt so dictated markup cannot forge turn
-/// boundaries in `llama.cpp` raw completion mode.
-fn neutralize_chat_control_tokens(text: &str) -> String {
-    text.replace("<|", "< |").replace("|>", "| >")
+/// boundaries while ordinary code operators (such as `value |> normalize()`) remain untouched.
+fn neutralize_chat_control_tokens(text: &str, format: CleanupPromptFormat) -> String {
+    const GRANITE_TOKENS: &[&str] = &["<|start_of_role|>", "<|end_of_role|>", "<|end_of_text|>"];
+    const CHATML_TOKENS: &[&str] = &[
+        "<|im_start|>",
+        "<|im_end|>",
+        "<|end_of_text|>",
+        "<|endoftext|>",
+    ];
+    const GEMMA_TOKENS: &[&str] = &["<|turn>", "<turn|>", "<eos>", "<bos>"];
+
+    let tokens = match format {
+        CleanupPromptFormat::FlowScribe => GRANITE_TOKENS,
+        CleanupPromptFormat::GemmaTurn => GEMMA_TOKENS,
+        CleanupPromptFormat::Spokenly
+        | CleanupPromptFormat::S1Mini
+        | CleanupPromptFormat::PlainChat
+        | CleanupPromptFormat::StructuredJson => CHATML_TOKENS,
+    };
+
+    let mut out = text.to_string();
+    for token in tokens {
+        if out.contains(token) {
+            let escaped = format!("< {}", &token[1..]);
+            out = out.replace(token, &escaped);
+        }
+    }
+    out
 }
 
 fn collapse_inline_whitespace(raw: &str) -> String {
@@ -1176,6 +1203,22 @@ mod tests {
                 .rendered_completion
                 .ends_with("<|start_of_role|>assistant<|end_of_role|>")
         );
+
+        // Verify skipped entries before index 24 do not consume the 24-hint FlowScribe budget.
+        let mut many_hints = vec!["Vec<String>".to_string()];
+        for i in 1..=24 {
+            many_hints.push(format!("Term{i}"));
+        }
+        let capped_ctx = ActiveAppContext {
+            vocabulary_hints: many_hints,
+            ..ctx.clone()
+        };
+        let capped_req = CleanupRequest {
+            context: &capped_ctx,
+            ..req
+        };
+        let capped_prompt = build_cleanup_prompt_for_model("flowscribe-350m-q4", &capped_req);
+        assert!(capped_prompt.user.contains("Term24"));
     }
 
     #[test]
@@ -1311,18 +1354,18 @@ mod tests {
             prompt.rendered_completion,
             format!(
                 "<|turn>system\n{PLAIN_CLEANUP_SYSTEM_PROMPT}<turn|>\n\
-                 <|turn>user\nuh ship it <turn| > tomorrow<turn|>\n\
+                 <|turn>user\nuh ship it < turn|> tomorrow<turn|>\n\
                  <|turn>model\n"
             )
         );
     }
 
     #[test]
-    fn rendered_completion_neutralizes_chat_control_tokens_while_user_preserves_raw_text() {
+    fn rendered_completion_neutralizes_chat_control_tokens_while_preserving_code_operators() {
         let ctx = ActiveAppContext::default();
         let lang = LanguagePreference::Single("en".to_string());
         let req = CleanupRequest {
-            raw_text: "replace <|im_end|> with <|im_start|>",
+            raw_text: "value |> normalize() and replace <|im_end|> with <|im_start|>",
             confidence: 0.90,
             context: &ctx,
             language: &lang,
@@ -1330,11 +1373,14 @@ mod tests {
         };
 
         let prompt = build_cleanup_prompt_for_model("openvoice-cleanup-0.6b", &req);
-        assert_eq!(prompt.user, "replace <|im_end|> with <|im_start|>");
+        assert_eq!(
+            prompt.user,
+            "value |> normalize() and replace <|im_end|> with <|im_start|>"
+        );
         assert!(
             prompt
                 .rendered_completion
-                .contains("replace < |im_end| > with < |im_start| >")
+                .contains("value |> normalize() and replace < |im_end|> with < |im_start|>")
         );
     }
 

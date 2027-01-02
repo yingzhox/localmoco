@@ -552,6 +552,11 @@ enum LocalmocoCore {
         guard ok, let outPtr else { return "" }
         return String(cString: outPtr)
     }
+
+    /// Returns `true` when `libonnxruntime` is dynamically available for live Stage-0 ONNX models.
+    static var isOnnxRuntimeAvailable: Bool {
+        localmoco_onnx_runtime_available()
+    }
 }
 
 /// Thread-safe RAII actor wrapping an opaque Rust `LocalmocoSessionHandle`.
@@ -586,17 +591,21 @@ actor LocalmocoCoreSession {
         neuralVadEnabled: Bool,
         smartTurnEnabled: Bool,
         vadSensitivity: Float,
-        silenceTimeoutMs: UInt64
+        silenceTimeoutMs: UInt64,
+        cacheDir: String = LocalmocoCore.defaultModelCacheDirectory
     ) -> Bool {
         guard let handle else { return false }
-        return localmoco_session_configure_frontend(
-            handle,
-            clearVoiceEnabled,
-            neuralVadEnabled,
-            smartTurnEnabled,
-            vadSensitivity,
-            silenceTimeoutMs
-        )
+        return cacheDir.withCString { cachePtr in
+            localmoco_session_configure_frontend_v2(
+                handle,
+                cachePtr,
+                clearVoiceEnabled,
+                neuralVadEnabled,
+                smartTurnEnabled,
+                vadSensitivity,
+                silenceTimeoutMs
+            )
+        }
     }
 
     @discardableResult

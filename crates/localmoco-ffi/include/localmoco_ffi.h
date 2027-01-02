@@ -71,6 +71,24 @@ uint8_t localmoco_check_model_compatibility(
 LocalmocoSessionHandle *localmoco_session_new(void);
 void localmoco_session_free(LocalmocoSessionHandle *handle);
 
+/* Returns true when `libonnxruntime` is dynamically available for live Stage-0 ONNX
+ * frontends (`silero-vad-v6`, `smart-turn-v3`). */
+bool localmoco_onnx_runtime_available(void);
+
+/* Configures Stage-0 audio frontend parameters on an idle session handle and, when
+ * `cache_dir` is non-NULL and `libonnxruntime` is available, binds verified cached
+ * `silero-vad-v6` and `smart-turn-v3` ONNX models (falling back cleanly to EnergyVad /
+ * SilenceTimeoutTurnDetector otherwise). */
+bool localmoco_session_configure_frontend_v2(
+    LocalmocoSessionHandle *handle,
+    const char *cache_dir,
+    bool clear_voice_enabled,
+    bool neural_vad_enabled,
+    bool smart_turn_enabled,
+    float vad_sensitivity,
+    uint64_t silence_timeout_ms
+);
+
 /* Configures Stage-0 audio frontend parameters on an idle session handle.
  * Returns false if handle is null, vad_sensitivity is non-finite, or a session is active. */
 bool localmoco_session_configure_frontend(

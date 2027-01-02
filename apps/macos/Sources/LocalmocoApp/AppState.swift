@@ -196,6 +196,7 @@ final class LocalmocoAppState {
     var isHotkeyActive: Bool = false
     var speechAnalyzerAvailable: Bool = false
     var llamaServerAvailable: Bool = LocalLlamaCleanupRunner.findServerBinary() != nil
+    var onnxRuntimeAvailable: Bool = LocalmocoCore.isOnnxRuntimeAvailable
     var liveAmplitude: Double = 0.0
 
     // General
@@ -255,6 +256,7 @@ final class LocalmocoAppState {
             sizeLabel: "2.2 MB",
             runtimeLabel: "ONNX FP32",
             licenseLabel: "MIT",
+            isLiveRuntimeAvailable: true,
             latencyLabelOverride: "0.06 ms"
         ),
     ]
@@ -267,7 +269,8 @@ final class LocalmocoAppState {
             paramLabel: "8M",
             sizeLabel: "8.7 MB",
             runtimeLabel: "ONNX INT8",
-            licenseLabel: "BSD-2-Clause"
+            licenseLabel: "BSD-2-Clause",
+            isLiveRuntimeAvailable: true
         ),
     ]
 

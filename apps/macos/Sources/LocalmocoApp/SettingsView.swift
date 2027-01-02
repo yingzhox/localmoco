@@ -398,10 +398,30 @@ struct SettingsView: View {
                 palette: palette
             )
 
+            modelList(
+                title: "Audio Frontend (Stage-0)",
+                models: appState.enhancerModels + appState.vadModels + appState.turnModels,
+                selectedID: nil,
+                palette: palette
+            )
+
+            let cachedLegacyModels = appState.legacyCatalogModels.filter { entry in
+                guard let status = modelCache.statuses[entry.id] else { return false }
+                switch status {
+                case .installed, .corrupted:
+                    return true
+                case .builtIn, .missing, .unknown:
+                    return false
+                }
+            }
+            if !cachedLegacyModels.isEmpty {
+                legacyCachedModelsList(models: cachedLegacyModels, palette: palette)
+            }
+
             settingsGroup(palette: palette) {
                 toggleRow(
                     "Keep Cleanup Model Warm",
-                    subtitle: "Auto-unloads after 15 minutes idle to stay under 40 MB RAM.",
+                    subtitle: "Auto-unloads after \(DictationCoordinator.idleUnloadDelayMinutes) minutes idle to stay under 40 MB RAM.",
                     isOn: $appState.keepCleanupWarm,
                     palette: palette,
                     showDivider: false
@@ -413,15 +433,78 @@ struct SettingsView: View {
         }
     }
 
+    private var allManagedModelIDs: [String] {
+        (
+            appState.asrModels
+                + appState.cleanupModels
+                + appState.enhancerModels
+                + appState.vadModels
+                + appState.turnModels
+        ).map(\.id) + appState.legacyCatalogModels.map(\.id)
+    }
+
+    private func legacyCachedModelsList(
+        models: [LocalmocoAppState.LegacyModelEntry],
+        palette: FinishPalette
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Cached Legacy Models")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(palette.textSecondary)
+
+            VStack(spacing: 0) {
+                ForEach(Array(models.enumerated()), id: \.element.id) { index, entry in
+                    if index > 0 {
+                        Divider().overlay(palette.hairlineBorder)
+                    }
+
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 8) {
+                                Text(entry.name)
+                                    .font(.system(size: 13, weight: .medium))
+                                    .foregroundStyle(palette.textPrimary)
+                                if let cacheStatus = modelCache.statuses[entry.id] {
+                                    Text(cacheStatus.displayLabel)
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(cacheStatusColor(for: cacheStatus, palette: palette))
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                }
+                            }
+                            Text("No longer in curated picker · remove to reclaim disk space")
+                                .font(.system(size: 11))
+                                .foregroundStyle(palette.textMuted)
+                        }
+                        Spacer()
+                        Button("Remove") {
+                            let allIDs = allManagedModelIDs
+                            Task { await modelCache.remove(modelID: entry.id, allModelIDs: allIDs) }
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(palette.statusError)
+                        .disabled(modelCache.busyModelIDs.contains(entry.id))
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                }
+            }
+            .settingsCard(palette: palette)
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        }
+    }
+
     private func refreshModelCacheStatuses() async {
-        let modelIDs = (appState.asrModels + appState.cleanupModels).map(\.id)
-        await modelCache.refresh(modelIDs: modelIDs)
+        appState.llamaServerAvailable = LocalLlamaCleanupRunner.findServerBinary() != nil
+        await modelCache.refresh(modelIDs: allManagedModelIDs)
     }
 
     private func modelList(
         title: String,
         models: [ModelOption],
-        selectedID: Binding<String>,
+        selectedID: Binding<String>?,
         palette: FinishPalette
     ) -> some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -431,7 +514,15 @@ struct SettingsView: View {
 
             VStack(spacing: 0) {
                 ForEach(Array(models.enumerated()), id: \.element.id) { index, model in
-                    let isSelected = selectedID.wrappedValue == model.id
+                    let isLlamaCleanup = model.runtimeLabel == "llama.cpp Metal"
+                    let isInstalledOnDisk: Bool = {
+                        if case .installed = modelCache.statuses[model.id] { return true }
+                        return false
+                    }()
+                    let isRuntimeReady = model.isLiveRuntimeAvailable
+                        && (!isLlamaCleanup || (appState.llamaServerAvailable && isInstalledOnDisk))
+                    let canSelect = selectedID != nil && isRuntimeReady
+                    let isSelected = canSelect && selectedID?.wrappedValue == model.id
                     let verdict = model.compatibility(with: appState.languageMode)
 
                     if index > 0 {
@@ -439,64 +530,108 @@ struct SettingsView: View {
                     }
 
                     HStack(spacing: 10) {
-                        Button {
-                            selectedID.wrappedValue = model.id
-                        } label: {
-                            HStack(spacing: 12) {
-                                VStack(alignment: .leading, spacing: 3) {
-                                    HStack(spacing: 8) {
-                                        Text(model.name)
-                                            .font(.system(size: 13, weight: .medium))
-                                            .foregroundStyle(palette.textPrimary)
-                                        Text(model.languageTag.rawValue)
+                        let rowSummary = HStack(spacing: 12) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(spacing: 8) {
+                                    Text(model.name)
+                                        .font(.system(size: 13, weight: .medium))
+                                        .foregroundStyle(palette.textPrimary)
+                                    Text(model.languageTag.rawValue)
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(badgeColor(for: verdict, palette: palette))
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                    if model.id == "apple-speech-analyzer" {
+                                        Text(appState.speechAnalyzerAvailable ? "Ready (macOS 26)" : "Fallback (SFSpeech)")
                                             .font(.system(size: 11))
-                                            .foregroundStyle(badgeColor(for: verdict, palette: palette))
+                                            .foregroundStyle(appState.speechAnalyzerAvailable ? palette.statusVerified : palette.statusWarning)
                                             .padding(.horizontal, 6)
                                             .padding(.vertical, 2)
-                                            .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
-                                        if model.id == "apple-speech-analyzer" {
-                                            Text(appState.speechAnalyzerAvailable ? "Ready (macOS 26)" : "Fallback (SFSpeech)")
-                                                .font(.system(size: 11))
-                                                .foregroundStyle(appState.speechAnalyzerAvailable ? palette.statusVerified : palette.statusWarning)
-                                                .padding(.horizontal, 6)
-                                                .padding(.vertical, 2)
-                                                .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
-                                        } else if let cacheStatus = modelCache.statuses[model.id] {
-                                            Text(cacheStatus.displayLabel)
-                                                .font(.system(size: 11))
-                                                .foregroundStyle(cacheStatusColor(for: cacheStatus, palette: palette))
-                                                .padding(.horizontal, 6)
-                                                .padding(.vertical, 2)
-                                                .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                            .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                    } else if let cacheStatus = modelCache.statuses[model.id] {
+                                        let badgeText: String = if !model.isLiveRuntimeAvailable && isInstalledOnDisk {
+                                            "\(cacheStatus.displayLabel) · Cache only"
+                                        } else {
+                                            cacheStatus.displayLabel
                                         }
+                                        Text(badgeText)
+                                            .font(.system(size: 11))
+                                            .foregroundStyle(cacheStatusColor(for: cacheStatus, palette: palette))
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
                                     }
-                                    if let metrics = model.metrics {
-                                        modelMetricsStrip(model: model, metrics: metrics, palette: palette)
-                                    }
-                                    Text(model.summaryLine)
-                                        .font(.system(size: 11))
-                                        .foregroundStyle(palette.textMuted)
-                                    if case let .limited(reason) = verdict {
-                                        Text("Limited: \(reason)")
-                                            .font(.system(size: 11.5))
+                                    if isLlamaCleanup && !appState.llamaServerAvailable {
+                                        Text("Needs llama.cpp")
+                                            .font(.system(size: 11))
                                             .foregroundStyle(palette.statusWarning)
-                                    } else if case let .incompatible(reason) = verdict {
-                                        Text("Incompatible: \(reason)")
-                                            .font(.system(size: 11.5))
-                                            .foregroundStyle(palette.statusError)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(Color.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                    } else if !model.isLiveRuntimeAvailable && selectedID != nil {
+                                        Text("Runner pending")
+                                            .font(.system(size: 11))
+                                            .foregroundStyle(palette.textMuted)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(Color.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
                                     }
                                 }
-                                Spacer()
+                                if let metrics = model.metrics {
+                                    modelMetricsStrip(model: model, metrics: metrics, palette: palette)
+                                }
+                                Text(model.summaryLine)
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(palette.textMuted)
+                                if case let .limited(reason) = verdict {
+                                    Text("Limited: \(reason)")
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(palette.statusWarning)
+                                } else if case let .incompatible(reason) = verdict {
+                                    Text("Incompatible: \(reason)")
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(palette.statusError)
+                                }
                             }
-                            .contentShape(Rectangle())
+                            Spacer()
                         }
-                        .buttonStyle(.plain)
 
-                        if let status = modelCache.statuses[model.id],
-                           case .installed = status
+                        if canSelect, let selectedID {
+                            Button {
+                                selectedID.wrappedValue = model.id
+                            } label: {
+                                rowSummary.contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        } else {
+                            rowSummary
+                        }
+
+                        if modelCache.verifyingModelIDs.contains(model.id) {
+                            Text("Verifying…")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(palette.textSecondary)
+                        } else if let progress = modelCache.downloadProgress[model.id] {
+                            HStack(spacing: 8) {
+                                Text("\(Int((progress * 100).rounded()))%")
+                                    .font(.system(size: 11.5, design: .monospaced))
+                                    .foregroundStyle(palette.textSecondary)
+                                Button("Cancel") {
+                                    modelCache.cancelDownload(modelID: model.id)
+                                }
+                                .buttonStyle(.plain)
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(palette.textMuted)
+                            }
+                        } else if let status = modelCache.statuses[model.id],
+                                  case .installed = status
                         {
                             Button("Remove") {
-                                let allIDs = (appState.asrModels + appState.cleanupModels).map(\.id)
+                                let allIDs = allManagedModelIDs
+                                if appState.selectedCleanupModelID == model.id {
+                                    appState.selectedCleanupModelID = "rules-only"
+                                }
                                 Task { await modelCache.remove(modelID: model.id, allModelIDs: allIDs) }
                             }
                             .buttonStyle(.plain)
@@ -506,22 +641,51 @@ struct SettingsView: View {
                         } else if let status = modelCache.statuses[model.id],
                                   case .corrupted = status
                         {
-                            Button("Remove") {
-                                let allIDs = (appState.asrModels + appState.cleanupModels).map(\.id)
-                                Task { await modelCache.remove(modelID: model.id, allModelIDs: allIDs) }
+                            HStack(spacing: 8) {
+                                if LocalmocoCore.modelDownloadInfo(modelID: model.id) != nil {
+                                    Button("Retry") {
+                                        let allIDs = allManagedModelIDs
+                                        Task { await modelCache.download(modelID: model.id, allModelIDs: allIDs) }
+                                    }
+                                    .buttonStyle(.plain)
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(palette.textPrimary)
+                                    .disabled(modelCache.busyModelIDs.contains(model.id))
+                                }
+                                Button("Remove") {
+                                    let allIDs = allManagedModelIDs
+                                    Task { await modelCache.remove(modelID: model.id, allModelIDs: allIDs) }
+                                }
+                                .buttonStyle(.plain)
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(palette.statusError)
+                                .disabled(modelCache.busyModelIDs.contains(model.id))
+                            }
+                        } else if let status = modelCache.statuses[model.id],
+                                  case .missing = status,
+                                  LocalmocoCore.modelDownloadInfo(modelID: model.id) != nil
+                        {
+                            Button("Download") {
+                                let allIDs = allManagedModelIDs
+                                Task { await modelCache.download(modelID: model.id, allModelIDs: allIDs) }
                             }
                             .buttonStyle(.plain)
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(palette.statusError)
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(palette.textPrimary)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
                             .disabled(modelCache.busyModelIDs.contains(model.id))
                         }
 
-                        Button {
-                            selectedID.wrappedValue = model.id
-                        } label: {
-                            radioIndicator(selected: isSelected, palette: palette)
+                        if canSelect, let selectedID {
+                            Button {
+                                selectedID.wrappedValue = model.id
+                            } label: {
+                                radioIndicator(selected: isSelected, palette: palette)
+                            }
+                            .buttonStyle(.plain)
                         }
-                        .buttonStyle(.plain)
                     }
                     .padding(.horizontal, 14)
                     .padding(.vertical, 10)

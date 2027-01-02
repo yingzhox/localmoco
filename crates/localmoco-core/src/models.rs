@@ -147,6 +147,9 @@ pub enum MemoryTier {
     HighRam,
 }
 
+/// Default Cloudflare R2 public CDN mirror for verified, permissively licensed model weights.
+pub const MODEL_MIRROR_BASE_URL: &str = "https://assets.localmoco.app";
+
 /// Declarative metadata for an ASR or cleanup model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ModelDescriptor {
@@ -162,6 +165,10 @@ pub struct ModelDescriptor {
     pub active_ram_mb: u32,
     pub typical_latency_ms: u32,
     pub license: &'static str,
+    /// Canonical pinned upstream `https://` download URL for single-file downloadable models.
+    pub download_url: Option<&'static str>,
+    /// Whether this model's license permits mirroring on Localmoco's R2 CDN (`MODEL_MIRROR_BASE_URL`).
+    pub mirror_enabled: bool,
     pub sha256: Option<&'static str>,
     /// Concise quality & speed metrics for at-a-glance catalog display.
     pub metrics: Option<ModelMetrics>,
@@ -190,6 +197,36 @@ impl ModelDescriptor {
     #[must_use]
     pub const fn meets_latency_target(&self) -> bool {
         self.typical_latency_ms < 400
+    }
+
+    /// Returns the immutable content-addressed R2 mirror URL when mirroring is permitted and a
+    /// SHA-256 digest is pinned.
+    #[must_use]
+    pub fn mirror_url(&self) -> Option<String> {
+        if !self.mirror_enabled || self.download_url.is_none() {
+            return None;
+        }
+        let sha = self.sha256?;
+        let prefix = sha.get(..16)?;
+        Some(format!(
+            "{MODEL_MIRROR_BASE_URL}/v1/models/{}/{prefix}.bin",
+            self.id
+        ))
+    }
+
+    /// Returns ordered candidate download URLs (`[r2_mirror_url?, upstream_url]`) for models that
+    /// have both a pinned `https://` upstream URL and a pinned SHA-256 digest.
+    #[must_use]
+    pub fn download_urls(&self) -> Vec<String> {
+        let (Some(upstream), Some(_)) = (self.download_url, self.sha256) else {
+            return Vec::new();
+        };
+        let mut urls = Vec::with_capacity(2);
+        if let Some(mirror) = self.mirror_url() {
+            urls.push(mirror);
+        }
+        urls.push(upstream.to_string());
+        urls
     }
 }
 
@@ -232,6 +269,10 @@ const BUILTIN_MODELS: &[ModelDescriptor] = &[
         // Measured Apple M4 Pro p50 per 16 ms hop: 0.41 ms (p95 0.49 ms, RTF 0.029).
         typical_latency_ms: 1,
         license: "MIT",
+        download_url: Some(
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/speech-enhancement-models/gtcrn_simple.onnx",
+        ),
+        mirror_enabled: true,
         sha256: Some("e77603ac0c23dac3227dd2d7135b3a585cbee2679048aecfa886657d3ae1b534"),
         metrics: Some(ModelMetrics {
             quality_score: 4,
@@ -255,6 +296,10 @@ const BUILTIN_MODELS: &[ModelDescriptor] = &[
         // Measured Apple M4 Pro p50 per 10 ms hop (`S=1`): 0.22 ms (p95 0.29 ms, RTF 0.023).
         typical_latency_ms: 1,
         license: "MIT/Apache-2.0",
+        download_url: Some(
+            "https://github.com/Rikorose/DeepFilterNet/raw/7b14b895fe7fc42cab72b4a4c1e49c982bd6404b/models/DeepFilterNet3_onnx.tar.gz",
+        ),
+        mirror_enabled: true,
         sha256: Some("c94d91f70911001c946e0fabb4aa9adc37045f45a03b56008cb0c8244cb63616"),
         metrics: Some(ModelMetrics {
             quality_score: 5,
@@ -279,6 +324,10 @@ const BUILTIN_MODELS: &[ModelDescriptor] = &[
         // Measured Apple M4 Pro p50 per 32 ms chunk: 0.062 ms (p95 0.070 ms, RTF 0.002).
         typical_latency_ms: 1,
         license: "MIT",
+        download_url: Some(
+            "https://github.com/snakers4/silero-vad/raw/v6.3/src/silero_vad/data/silero_vad.onnx",
+        ),
+        mirror_enabled: true,
         sha256: Some("f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31"),
         metrics: Some(ModelMetrics {
             quality_score: 5,
@@ -304,6 +353,10 @@ const BUILTIN_MODELS: &[ModelDescriptor] = &[
         // Measured Apple M4 Pro p50 total: ~17 ms (10.9-12.5 ms ORT @ 4 threads + 4.4 ms mel FE; 36 ms ORT @ 1t).
         typical_latency_ms: 17,
         license: "BSD-2-Clause",
+        download_url: Some(
+            "https://huggingface.co/pipecat-ai/smart-turn-v3/resolve/f766f81d3cfdf7737ac64aad813d91bbfd56bf93/smart-turn-v3.2-cpu.onnx",
+        ),
+        mirror_enabled: true,
         sha256: Some("2bb026316b14a660486a75b1733cd3fbab8c2fd0314dc9af7be49f8cca967e4f"),
         metrics: Some(ModelMetrics {
             quality_score: 4,
@@ -327,6 +380,8 @@ const BUILTIN_MODELS: &[ModelDescriptor] = &[
         active_ram_mb: 23,
         typical_latency_ms: 102,
         license: "Apple OS",
+        download_url: None,
+        mirror_enabled: false,
         sha256: None,
         metrics: Some(ModelMetrics {
             quality_score: 3,
@@ -345,13 +400,17 @@ const BUILTIN_MODELS: &[ModelDescriptor] = &[
         },
         supports_streaming: true,
         param_count_millions: 600,
-        // Verified FluidAudio CoreML bundle on disk (214 MB; raw safetensors 178 MB).
-        download_size_mb: 214,
+        // Verified gzipped CoreML bundle on R2 (177,315,948 B / ~177 MB; 214 MB extracted).
+        download_size_mb: 177,
         // Measured Apple M4 Pro phys_footprint with `.cpuAndGPU` on 120 public clips (Peak RSS: 386 MB).
         active_ram_mb: 287,
         typical_latency_ms: 71,
         license: "CC-BY-4.0",
-        sha256: None,
+        download_url: Some(
+            "https://assets.localmoco.app/v1/models/parakeet-redux-coreml/455fc7cecc775936.tar.gz",
+        ),
+        mirror_enabled: false,
+        sha256: Some("455fc7cecc775936774004a7d82e150cc262569d34616f02e5baba2b0e42c4af"),
         metrics: Some(ModelMetrics {
             quality_score: 5,
             speed_score: 5,
@@ -367,13 +426,17 @@ const BUILTIN_MODELS: &[ModelDescriptor] = &[
         language_capability: LanguageCapability::EnglishOnly,
         supports_streaming: true,
         param_count_millions: 34,
-        // Verified moonshine-voice quantized streaming bundle (43.3 MiB / 45.4 MB).
-        download_size_mb: 45,
+        // Verified gzipped moonshine-voice quantized streaming bundle on R2 (38,867,649 B / ~39 MB).
+        download_size_mb: 39,
         // Measured Apple M4 Pro phys_footprint on 120 public clips (Peak RSS: 361 MB).
         active_ram_mb: 292,
         typical_latency_ms: 24,
         license: "MIT",
-        sha256: None,
+        download_url: Some(
+            "https://assets.localmoco.app/v1/models/moonshine-streaming-tiny-en/53909f6ecca53182.tar.gz",
+        ),
+        mirror_enabled: false,
+        sha256: Some("53909f6ecca53182d115366bfa5475be5f1efa403b11e093c59ecada320394a9"),
         metrics: Some(ModelMetrics {
             quality_score: 3,
             speed_score: 5,
@@ -389,13 +452,17 @@ const BUILTIN_MODELS: &[ModelDescriptor] = &[
         language_capability: LanguageCapability::EnglishOnly,
         supports_streaming: true,
         param_count_millions: 123,
-        // Verified moonshine-voice quantized small streaming bundle (135.9 MiB / 142.5 MB).
-        download_size_mb: 142,
+        // Verified gzipped INT8 ONNX bundle on R2 (125,660,423 B / ~126 MB).
+        download_size_mb: 126,
         // Measured Apple M4 Pro phys_footprint on 120 public clips up to 15s (Peak RSS: 698 MB).
         active_ram_mb: 462,
         typical_latency_ms: 49,
         license: "MIT",
-        sha256: None,
+        download_url: Some(
+            "https://assets.localmoco.app/v1/models/moonshine-streaming-small-en/1f4f7a6e30709a94.tar.gz",
+        ),
+        mirror_enabled: false,
+        sha256: Some("1f4f7a6e30709a94c4117b2e388101655b42c0d307b003272ab92e7dab092e1f"),
         metrics: Some(ModelMetrics {
             quality_score: 4,
             speed_score: 5,
@@ -417,6 +484,8 @@ const BUILTIN_MODELS: &[ModelDescriptor] = &[
         active_ram_mb: 588,
         typical_latency_ms: 76,
         license: "MIT",
+        download_url: None,
+        mirror_enabled: false,
         sha256: None,
         metrics: Some(ModelMetrics {
             quality_score: 4,
@@ -441,6 +510,8 @@ const BUILTIN_MODELS: &[ModelDescriptor] = &[
         active_ram_mb: 263,
         typical_latency_ms: 23,
         license: "Apache-2.0",
+        download_url: None,
+        mirror_enabled: false,
         sha256: None,
         metrics: Some(ModelMetrics {
             quality_score: 1,
@@ -463,6 +534,8 @@ const BUILTIN_MODELS: &[ModelDescriptor] = &[
         active_ram_mb: 255,
         typical_latency_ms: 7,
         license: "NVIDIA Open Model",
+        download_url: None,
+        mirror_enabled: false,
         sha256: None,
         metrics: Some(ModelMetrics {
             quality_score: 3,
@@ -483,6 +556,8 @@ const BUILTIN_MODELS: &[ModelDescriptor] = &[
         active_ram_mb: 100,
         typical_latency_ms: 75,
         license: "VoxNexus Community 1.0",
+        download_url: None,
+        mirror_enabled: false,
         sha256: None,
         metrics: Some(ModelMetrics {
             quality_score: 3,
@@ -505,6 +580,8 @@ const BUILTIN_MODELS: &[ModelDescriptor] = &[
         active_ram_mb: 150,
         typical_latency_ms: 180,
         license: "MIT",
+        download_url: None,
+        mirror_enabled: false,
         sha256: None,
         metrics: Some(ModelMetrics {
             quality_score: 2,
@@ -524,13 +601,17 @@ const BUILTIN_MODELS: &[ModelDescriptor] = &[
         },
         supports_streaming: false,
         param_count_millions: 234,
-        // Verified sherpa-onnx INT8 ONNX bundle (228.5 MiB / 239.6 MB).
-        download_size_mb: 240,
+        // Verified gzipped sherpa-onnx INT8 bundle on R2 (160,306,824 B / ~160 MB; 240 MB extracted).
+        download_size_mb: 160,
         // Measured Apple M4 Pro onnxruntime phys_footprint on <=6s dictation (628 MB peak across 15s clips).
         active_ram_mb: 348,
         typical_latency_ms: 47,
         license: "MIT",
-        sha256: None,
+        download_url: Some(
+            "https://assets.localmoco.app/v1/models/sensevoice-small/1026ba4f2dda3524.tar.gz",
+        ),
+        mirror_enabled: false,
+        sha256: Some("1026ba4f2dda35248196402c52a579ca2f1ad92c2ee8a70c7a0e69c66723a54d"),
         metrics: Some(ModelMetrics {
             quality_score: 5,
             speed_score: 5,
@@ -552,6 +633,8 @@ const BUILTIN_MODELS: &[ModelDescriptor] = &[
         active_ram_mb: 1900,
         typical_latency_ms: 140,
         license: "Apache-2.0",
+        download_url: None,
+        mirror_enabled: false,
         sha256: None,
         metrics: None,
     },
@@ -567,6 +650,8 @@ const BUILTIN_MODELS: &[ModelDescriptor] = &[
         active_ram_mb: 0,
         typical_latency_ms: 160,
         license: "Apache-2.0",
+        download_url: None,
+        mirror_enabled: false,
         sha256: None,
         metrics: None,
     },
@@ -585,7 +670,11 @@ const BUILTIN_MODELS: &[ModelDescriptor] = &[
         active_ram_mb: 226,
         typical_latency_ms: 97,
         license: "Apache-2.0",
-        sha256: None,
+        download_url: Some(
+            "https://huggingface.co/Abdullahu5mani/FlowScribe-350M-GGUF/resolve/d14ea8b0b9a26705b83357052b39e1218b9ddd59/flowscribe-350m-Q4_K_M.gguf",
+        ),
+        mirror_enabled: true,
+        sha256: Some("ba8248deeeb2b0947e8099020e6e2912aab8ecc04405166b81da103030c05447"),
         metrics: Some(ModelMetrics {
             quality_score: 5,
             speed_score: 4,
@@ -609,7 +698,11 @@ const BUILTIN_MODELS: &[ModelDescriptor] = &[
         active_ram_mb: 256,
         typical_latency_ms: 69,
         license: "Apache-2.0",
-        sha256: None,
+        download_url: Some(
+            "https://huggingface.co/spokenly/cleanup-1-gguf/resolve/79936c95e5c0ea9162ae7a435e64cb3127020e36/cleanup-1-q8_0.gguf",
+        ),
+        mirror_enabled: true,
+        sha256: Some("66509e0fe1578d2ac4b0773c79a6c83e8d6f218618dfe11e4532beacd999b6e8"),
         metrics: Some(ModelMetrics {
             quality_score: 5,
             speed_score: 5,
@@ -632,7 +725,11 @@ const BUILTIN_MODELS: &[ModelDescriptor] = &[
         active_ram_mb: 358,
         typical_latency_ms: 81,
         license: "Apache-2.0",
-        sha256: None,
+        download_url: Some(
+            "https://huggingface.co/ghostwriter-app/openvoice-cleanup/resolve/a9b68aee8f530015c4b4d46a5192f74b5b0253c1/qwen3-0.6b-cleanup-q8_0.gguf",
+        ),
+        mirror_enabled: true,
+        sha256: Some("504ce613a032aa46bfb8bcad9db216c985212cebab942a8010b303d41d0d559a"),
         metrics: Some(ModelMetrics {
             quality_score: 4,
             speed_score: 4,
@@ -654,7 +751,11 @@ const BUILTIN_MODELS: &[ModelDescriptor] = &[
         active_ram_mb: 255,
         typical_latency_ms: 68,
         license: "Apache-2.0 (S1-mini)",
-        sha256: None,
+        download_url: Some(
+            "https://huggingface.co/superwhisper/s1-mini-GGUF/resolve/34add00a48a2e5d24e5a4ee5405a99620a3a240c/s1-mini-q4_k_m.gguf",
+        ),
+        mirror_enabled: true,
+        sha256: Some("3b41ebe2502cbd03e811d5d16b022f5ab551eda58d62597d152f89535003c634"),
         metrics: Some(ModelMetrics {
             quality_score: 5,
             speed_score: 5,
@@ -678,7 +779,11 @@ const BUILTIN_MODELS: &[ModelDescriptor] = &[
         active_ram_mb: 355,
         typical_latency_ms: 63,
         license: "Apache-2.0",
-        sha256: None,
+        download_url: Some(
+            "https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/50968a4468ef4233ed78cd7c3de230dd1d61a56b/Qwen3-0.6B-Q4_K_M.gguf",
+        ),
+        mirror_enabled: true,
+        sha256: Some("ac2d97712095a558e31573f62f466a3f9d93990898b0ec79d7c974c1780d524a"),
         metrics: Some(ModelMetrics {
             quality_score: 2,
             speed_score: 5,
@@ -702,7 +807,11 @@ const BUILTIN_MODELS: &[ModelDescriptor] = &[
         active_ram_mb: 204,
         typical_latency_ms: 100,
         license: "LFM Open License",
-        sha256: None,
+        download_url: Some(
+            "https://huggingface.co/LiquidAI/LFM2-700M-GGUF/resolve/fd39e80d7a5ac61494ffff577e61bbbfddbd0d02/LFM2-700M-Q4_K_M.gguf",
+        ),
+        mirror_enabled: false,
+        sha256: Some("684e8406dc13321452b3f6aeca432776e2a6a7e1ad6c23f7887b8fe3efbe2efa"),
         metrics: Some(ModelMetrics {
             quality_score: 1,
             speed_score: 4,
@@ -724,6 +833,8 @@ const BUILTIN_MODELS: &[ModelDescriptor] = &[
         active_ram_mb: 640,
         typical_latency_ms: 185,
         license: "Apache-2.0",
+        download_url: None,
+        mirror_enabled: false,
         sha256: None,
         metrics: None,
     },
@@ -741,6 +852,8 @@ const BUILTIN_MODELS: &[ModelDescriptor] = &[
         active_ram_mb: 1450,
         typical_latency_ms: 210,
         license: "Gemma Terms",
+        download_url: None,
+        mirror_enabled: false,
         sha256: None,
         metrics: None,
     },
@@ -758,6 +871,8 @@ const BUILTIN_MODELS: &[ModelDescriptor] = &[
         active_ram_mb: 0,
         typical_latency_ms: 220,
         license: "Apple OS",
+        download_url: None,
+        mirror_enabled: false,
         sha256: None,
         metrics: None,
     },
@@ -773,6 +888,8 @@ const BUILTIN_MODELS: &[ModelDescriptor] = &[
         active_ram_mb: 0,
         typical_latency_ms: 1,
         license: "Apache-2.0",
+        download_url: None,
+        mirror_enabled: false,
         sha256: None,
         metrics: Some(ModelMetrics {
             quality_score: 2,
@@ -1325,5 +1442,88 @@ mod tests {
             ),
             CompatibilityStatus::Limited { .. }
         ));
+    }
+
+    #[test]
+    fn downloadable_models_enforce_https_sha256_pins_and_mirror_order() {
+        let mut pinned_count = 0usize;
+        for model in builtin_models() {
+            if let Some(url) = model.download_url {
+                pinned_count += 1;
+                assert!(
+                    url.starts_with("https://"),
+                    "model `{}` download_url must use https://",
+                    model.id
+                );
+                assert!(
+                    !url.contains("/resolve/main/"),
+                    "model `{}` download_url must pin an immutable revision instead of /resolve/main/: {url}",
+                    model.id
+                );
+                assert!(
+                    model.download_size_mb > 0,
+                    "model `{}` must declare non-zero download_size_mb",
+                    model.id
+                );
+                let sha = model.sha256.unwrap_or_else(|| {
+                    panic!(
+                        "model `{}` has download_url without pinned sha256",
+                        model.id
+                    )
+                });
+                assert_eq!(
+                    sha.len(),
+                    64,
+                    "model `{}` sha256 must be 64 hex chars",
+                    model.id
+                );
+                assert!(
+                    sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+                    "model `{}` sha256 must be lowercase hex",
+                    model.id
+                );
+            } else {
+                assert!(
+                    !model.mirror_enabled,
+                    "model `{}` cannot enable mirror without download_url",
+                    model.id
+                );
+                assert_eq!(model.download_urls(), Vec::<String>::new());
+            }
+        }
+        assert!(pinned_count >= 14);
+
+        for stt_id in [
+            "parakeet-redux-coreml",
+            "sensevoice-small",
+            "moonshine-streaming-small-en",
+            "moonshine-streaming-tiny-en",
+        ] {
+            let stt = find_model(stt_id).unwrap_or_else(|| panic!("{stt_id} exists"));
+            let stt_urls = stt.download_urls();
+            assert_eq!(stt_urls.len(), 1);
+            assert!(
+                stt_urls[0].starts_with("https://assets.localmoco.app/v1/models/")
+                    && stt_urls[0].ends_with(".tar.gz"),
+                "STT bundle `{stt_id}` should point to verified R2 .tar.gz"
+            );
+        }
+
+        let flowscribe = find_model("flowscribe-350m-q4").expect("flowscribe exists");
+        let urls = flowscribe.download_urls();
+        assert_eq!(urls.len(), 2);
+        assert_eq!(
+            urls[0],
+            "https://assets.localmoco.app/v1/models/flowscribe-350m-q4/ba8248deeeb2b094.bin"
+        );
+        assert!(urls[1].starts_with("https://huggingface.co/Abdullahu5mani/FlowScribe-350M-GGUF/"));
+
+        let lfm2 = find_model("lfm2-700m-q4").expect("lfm2 exists");
+        assert!(!lfm2.mirror_enabled);
+        assert_eq!(lfm2.download_urls().len(), 1);
+        assert!(lfm2.download_urls()[0].starts_with("https://huggingface.co/LiquidAI/"));
+
+        let rules = find_model("rules-only").expect("rules exists");
+        assert_eq!(rules.download_urls(), Vec::<String>::new());
     }
 }

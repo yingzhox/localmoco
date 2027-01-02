@@ -86,6 +86,8 @@ struct ModelOption: Identifiable, Sendable {
     let runtimeLabel: String
     let latencyLabel: String
     let licenseLabel: String
+    /// Whether this model's runtime is wired into live dictation today (`false` = cache-only download).
+    let isLiveRuntimeAvailable: Bool
     let metrics: ModelMetrics?
 
     /// Hydrates active RAM, typical latency, and benchmark metrics directly from `localmoco-core`
@@ -98,6 +100,7 @@ struct ModelOption: Identifiable, Sendable {
         sizeLabel: String,
         runtimeLabel: String,
         licenseLabel: String,
+        isLiveRuntimeAvailable: Bool = false,
         latencyLabelOverride: String? = nil
     ) {
         self.id = id
@@ -107,6 +110,7 @@ struct ModelOption: Identifiable, Sendable {
         self.sizeLabel = sizeLabel
         self.runtimeLabel = runtimeLabel
         self.licenseLabel = licenseLabel
+        self.isLiveRuntimeAvailable = isLiveRuntimeAvailable
 
         if let snapshot = LocalmocoCore.modelMetrics(modelID: id) {
             self.ramMB = snapshot.activeRamMB
@@ -191,6 +195,7 @@ final class LocalmocoAppState {
     var isHUDVisible: Bool = false
     var isHotkeyActive: Bool = false
     var speechAnalyzerAvailable: Bool = false
+    var llamaServerAvailable: Bool = LocalLlamaCleanupRunner.findServerBinary() != nil
     var liveAmplitude: Double = 0.0
 
     // General
@@ -268,8 +273,27 @@ final class LocalmocoAppState {
 
     // Models (metrics hydrated from `crates/localmoco-core/src/models.rs` via `localmoco-ffi`)
     var selectedAsrModelID: String = "apple-speech-analyzer"
-    var selectedCleanupModelID: String = "flowscribe-350m-q4"
+    var selectedCleanupModelID: String = "rules-only"
     var keepCleanupWarm: Bool = true
+
+    /// Previously selectable/downloadable catalog IDs omitted from the curated picker.
+    /// Inspected during cache refresh so users who downloaded them earlier still get an in-app Remove action.
+    struct LegacyModelEntry: Identifiable, Sendable {
+        let id: String
+        let name: String
+    }
+
+    let legacyCatalogModels: [LegacyModelEntry] = [
+        LegacyModelEntry(id: "qwen3-0.6b-q4", name: "Qwen 3 0.6B (Q4)"),
+        LegacyModelEntry(id: "lfm2-700m-q4", name: "Liquid LFM2 700M (Q4)"),
+        LegacyModelEntry(id: "qwen35-0.8b-q4", name: "Qwen 3.5 0.8B (Q4)"),
+        LegacyModelEntry(id: "gemma4-e2b-q4", name: "Gemma 4 E2B (Q4)"),
+        LegacyModelEntry(id: "moonshine-v2-en-onnx", name: "Moonshine v2 Medium"),
+        LegacyModelEntry(id: "sherpa-zipformer-bilingual-zh-en", name: "Zipformer Bilingual (EN + 中文)"),
+        LegacyModelEntry(id: "parakeet-realtime-eou-120m", name: "Parakeet Realtime EOU"),
+        LegacyModelEntry(id: "voxnexus-asr-en-24m", name: "VoxNexus-ASR 24M"),
+        LegacyModelEntry(id: "qwen3-asr-streaming", name: "Qwen3-ASR 0.6B"),
+    ]
 
     let asrModels: [ModelOption] = [
         ModelOption(
@@ -279,23 +303,24 @@ final class LocalmocoAppState {
             paramLabel: "OS",
             sizeLabel: "0 MB",
             runtimeLabel: "Apple Silicon",
-            licenseLabel: "Apple OS"
+            licenseLabel: "Apple OS",
+            isLiveRuntimeAvailable: true
         ),
         ModelOption(
             id: "parakeet-redux-coreml",
             name: "Parakeet-Redux 0.6B",
             languageTag: .euMultilingual,
             paramLabel: "600M",
-            sizeLabel: "214 MB",
+            sizeLabel: "177 MB",
             runtimeLabel: "CoreML GPU",
             licenseLabel: "CC-BY-4.0"
         ),
         ModelOption(
-            id: "moonshine-streaming-tiny-en",
-            name: "Moonshine Streaming Tiny",
-            languageTag: .englishOnly,
-            paramLabel: "34M",
-            sizeLabel: "45 MB",
+            id: "sensevoice-small",
+            name: "SenseVoice Small (EN + 中文)",
+            languageTag: .codeSwitching,
+            paramLabel: "234M",
+            sizeLabel: "160 MB",
             runtimeLabel: "ONNX INT8",
             licenseLabel: "MIT"
         ),
@@ -304,72 +329,18 @@ final class LocalmocoAppState {
             name: "Moonshine Streaming Small",
             languageTag: .englishOnly,
             paramLabel: "123M",
-            sizeLabel: "142 MB",
+            sizeLabel: "126 MB",
             runtimeLabel: "ONNX INT8",
             licenseLabel: "MIT"
         ),
         ModelOption(
-            id: "moonshine-v2-en-onnx",
-            name: "Moonshine v2 Medium",
+            id: "moonshine-streaming-tiny-en",
+            name: "Moonshine Streaming Tiny",
             languageTag: .englishOnly,
-            paramLabel: "245M",
-            sizeLabel: "269 MB",
+            paramLabel: "34M",
+            sizeLabel: "39 MB",
             runtimeLabel: "ONNX INT8",
             licenseLabel: "MIT"
-        ),
-        ModelOption(
-            id: "sherpa-zipformer-bilingual-zh-en",
-            name: "Zipformer Bilingual (EN + 中文)",
-            languageTag: .codeSwitching,
-            paramLabel: "65M",
-            sizeLabel: "199 MB",
-            runtimeLabel: "ONNX INT8",
-            licenseLabel: "Apache-2.0"
-        ),
-        ModelOption(
-            id: "parakeet-realtime-eou-120m",
-            name: "Parakeet Realtime EOU",
-            languageTag: .englishOnly,
-            paramLabel: "120M",
-            sizeLabel: "220 MB",
-            runtimeLabel: "CoreML / ANE",
-            licenseLabel: "NVIDIA Open"
-        ),
-        ModelOption(
-            id: "voxnexus-asr-en-24m",
-            name: "VoxNexus-ASR 24M",
-            languageTag: .englishOnly,
-            paramLabel: "24M",
-            sizeLabel: "27 MB",
-            runtimeLabel: "ONNX INT8",
-            licenseLabel: "VoxNexus Community"
-        ),
-        ModelOption(
-            id: "sensevoice-small",
-            name: "SenseVoice Small (EN + 中文)",
-            languageTag: .codeSwitching,
-            paramLabel: "234M",
-            sizeLabel: "240 MB",
-            runtimeLabel: "ONNX INT8",
-            licenseLabel: "MIT"
-        ),
-        ModelOption(
-            id: "phonon-2.5-en",
-            name: "Phonon-2.5 English (High RAM)",
-            languageTag: .englishOnly,
-            paramLabel: "600M",
-            sizeLabel: "158 MB",
-            runtimeLabel: "MLX",
-            licenseLabel: "CC-BY-4.0"
-        ),
-        ModelOption(
-            id: "qwen3-asr-streaming",
-            name: "Qwen3-ASR 0.6B (High RAM)",
-            languageTag: .codeSwitching,
-            paramLabel: "600M",
-            sizeLabel: "410 MB",
-            runtimeLabel: "ONNX INT8",
-            licenseLabel: "Apache-2.0"
         ),
     ]
 
@@ -380,8 +351,9 @@ final class LocalmocoAppState {
             languageTag: .englishOnly,
             paramLabel: "350M",
             sizeLabel: "223 MB",
-            runtimeLabel: "Dictation LLM",
-            licenseLabel: "Apache-2.0"
+            runtimeLabel: "llama.cpp Metal",
+            licenseLabel: "Apache-2.0",
+            isLiveRuntimeAvailable: true
         ),
         ModelOption(
             id: "spokenly-cleanup-1",
@@ -389,8 +361,9 @@ final class LocalmocoAppState {
             languageTag: .codeSwitching,
             paramLabel: "600M",
             sizeLabel: "639 MB",
-            runtimeLabel: "Dictation LLM",
-            licenseLabel: "Apache-2.0"
+            runtimeLabel: "llama.cpp Metal",
+            licenseLabel: "Apache-2.0",
+            isLiveRuntimeAvailable: true
         ),
         ModelOption(
             id: "s1-mini-q4",
@@ -398,8 +371,9 @@ final class LocalmocoAppState {
             languageTag: .englishOnly,
             paramLabel: "600M",
             sizeLabel: "484 MB",
-            runtimeLabel: "Dictation LLM",
-            licenseLabel: "S1-mini / Apache-2.0"
+            runtimeLabel: "llama.cpp Metal",
+            licenseLabel: "S1-mini / Apache-2.0",
+            isLiveRuntimeAvailable: true
         ),
         ModelOption(
             id: "openvoice-cleanup-0.6b",
@@ -407,44 +381,9 @@ final class LocalmocoAppState {
             languageTag: .englishOnly,
             paramLabel: "600M",
             sizeLabel: "639 MB",
-            runtimeLabel: "Dictation LLM",
-            licenseLabel: "Apache-2.0"
-        ),
-        ModelOption(
-            id: "qwen3-0.6b-q4",
-            name: "Qwen 3 0.6B (Q4)",
-            languageTag: .codeSwitching,
-            paramLabel: "600M",
-            sizeLabel: "397 MB",
-            runtimeLabel: "Local LLM",
-            licenseLabel: "Apache-2.0"
-        ),
-        ModelOption(
-            id: "lfm2-700m-q4",
-            name: "Liquid LFM2 700M (Q4)",
-            languageTag: .multilingual,
-            paramLabel: "700M",
-            sizeLabel: "469 MB",
-            runtimeLabel: "Local LLM",
-            licenseLabel: "LFM Open"
-        ),
-        ModelOption(
-            id: "qwen35-0.8b-q4",
-            name: "Qwen 3.5 0.8B (Q4)",
-            languageTag: .codeSwitching,
-            paramLabel: "800M",
-            sizeLabel: "580 MB",
-            runtimeLabel: "Local LLM",
-            licenseLabel: "Apache-2.0"
-        ),
-        ModelOption(
-            id: "gemma4-e2b-q4",
-            name: "Gemma 4 E2B (Q4)",
-            languageTag: .multilingual,
-            paramLabel: "2B",
-            sizeLabel: "1.3 GB",
-            runtimeLabel: "Local LLM",
-            licenseLabel: "Gemma Terms"
+            runtimeLabel: "llama.cpp Metal",
+            licenseLabel: "Apache-2.0",
+            isLiveRuntimeAvailable: true
         ),
         ModelOption(
             id: "rules-only",
@@ -454,6 +393,7 @@ final class LocalmocoAppState {
             sizeLabel: "0 MB",
             runtimeLabel: "Deterministic",
             licenseLabel: "Apache-2.0",
+            isLiveRuntimeAvailable: true,
             latencyLabelOverride: "<1 ms"
         ),
     ]

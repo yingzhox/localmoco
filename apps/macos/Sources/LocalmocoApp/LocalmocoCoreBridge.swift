@@ -95,9 +95,16 @@ enum LocalmocoCore {
         }
     }
 
-    struct ModelStoreError: LocalizedError, Sendable {
-        let message: String
-        var errorDescription: String? { message }
+    enum ModelStoreError: LocalizedError, Sendable {
+        case checksumMismatch(String)
+        case localFailure(String)
+
+        var errorDescription: String? {
+            switch self {
+            case let .checksumMismatch(message), let .localFailure(message):
+                message
+            }
+        }
     }
 
     static func installModelFile(
@@ -123,7 +130,10 @@ enum LocalmocoCore {
         }
         if !ok {
             let msg = errorPtr.map { String(cString: $0) } ?? "Failed to install model \(modelID)"
-            throw ModelStoreError(message: msg)
+            if msg.localizedCaseInsensitiveContains("checksum mismatch") {
+                throw ModelStoreError.checksumMismatch(msg)
+            }
+            throw ModelStoreError.localFailure(msg)
         }
     }
 
@@ -146,7 +156,7 @@ enum LocalmocoCore {
         }
         if !ok {
             let msg = errorPtr.map { String(cString: $0) } ?? "Failed to remove model \(modelID)"
-            throw ModelStoreError(message: msg)
+            throw ModelStoreError.localFailure(msg)
         }
         return removed
     }
@@ -164,7 +174,7 @@ enum LocalmocoCore {
         }
         if !ok {
             let msg = errorPtr.map { String(cString: $0) } ?? "Failed to inspect model cache"
-            throw ModelStoreError(message: msg)
+            throw ModelStoreError.localFailure(msg)
         }
         return total
     }
@@ -360,6 +370,99 @@ enum LocalmocoCore {
             typicalLatencyMs: Int(typicalLatencyMs),
             metrics: metrics
         )
+    }
+
+    struct ModelDownloadInfo: Equatable, Sendable {
+        let urls: [URL]
+        let sha256: String
+        let downloadSizeMB: Int
+    }
+
+    static func modelDownloadInfo(modelID: String) -> ModelDownloadInfo? {
+        var urlsPtr: UnsafeMutablePointer<CChar>?
+        var shaPtr: UnsafeMutablePointer<CChar>?
+        var sizeMB: UInt32 = 0
+
+        let ok = modelID.withCString { idPtr in
+            localmoco_model_download_info(idPtr, &urlsPtr, &shaPtr, &sizeMB)
+        }
+        defer {
+            if let urlsPtr {
+                localmoco_string_free(urlsPtr)
+            }
+            if let shaPtr {
+                localmoco_string_free(shaPtr)
+            }
+        }
+
+        guard ok, let urlsPtr, let shaPtr else { return nil }
+        let urls = String(cString: urlsPtr)
+            .split(separator: "\n")
+            .compactMap { URL(string: String($0)) }
+            .filter { $0.scheme?.lowercased() == "https" }
+        guard !urls.isEmpty else { return nil }
+        return ModelDownloadInfo(
+            urls: urls,
+            sha256: String(cString: shaPtr),
+            downloadSizeMB: Int(sizeMB)
+        )
+    }
+
+    static func shouldBypassCleanupLLM(
+        rawText: String,
+        confidence: Float,
+        languageMode: LanguageModeOption
+    ) -> Bool {
+        rawText.withCString { rawPtr in
+            localmoco_cleanup_should_bypass_llm(rawPtr, confidence, languageMode.ffiCode)
+        }
+    }
+
+    static func buildLlamaCompletionRequest(
+        modelID: String,
+        rawText: String,
+        context: LocalAppContext,
+        vocabularyHints: [String] = [],
+        languageMode: LanguageModeOption,
+        maxTokens: UInt32 = 160
+    ) -> String? {
+        var jsonPtr: UnsafeMutablePointer<CChar>?
+        let joinedHints: String? = vocabularyHints.isEmpty ? nil : vocabularyHints.joined(separator: "\n")
+
+        let ok = modelID.withCString { modelPtr in
+            rawText.withCString { rawPtr in
+                context.appID.withCString { appIDPtr in
+                    context.appName.withCString { appNamePtr in
+                        withOptionalCString(context.surroundingText) { surroundingPtr in
+                            withOptionalCString(context.windowTitle) { windowTitlePtr in
+                                withOptionalCString(joinedHints) { hintsPtr in
+                                    localmoco_build_llama_completion_request(
+                                        modelPtr,
+                                        rawPtr,
+                                        appIDPtr,
+                                        appNamePtr,
+                                        surroundingPtr,
+                                        windowTitlePtr,
+                                        hintsPtr,
+                                        languageMode.ffiCode,
+                                        maxTokens,
+                                        &jsonPtr
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        defer {
+            if let jsonPtr {
+                localmoco_string_free(jsonPtr)
+            }
+        }
+
+        guard ok, let jsonPtr else { return nil }
+        return String(cString: jsonPtr)
     }
 }
 

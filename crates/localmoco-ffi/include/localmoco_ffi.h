@@ -246,6 +246,43 @@ bool localmoco_model_metrics(
     char **out_quality_label
 );
 
+/* Returns ordered mirror-first download URLs (newline-delimited) and the pinned SHA-256 digest
+ * for `model_id`. Returns true when the model is downloadable with a verified SHA-256 pin;
+ * returns false for built-in, OS-managed, unknown, or multi-file bundle models.
+ * Non-null strings written to `*out_urls_newline` and `*out_sha256` must be freed with
+ * `localmoco_string_free`. */
+bool localmoco_model_download_info(
+    const char *model_id,
+    char **out_urls_newline,
+    char **out_sha256,
+    uint32_t *out_size_mb
+);
+
+/* Returns true when `raw_text` qualifies for the `<1 ms` deterministic cleanup fast path and
+ * can bypass the local cleanup LLM. */
+bool localmoco_cleanup_should_bypass_llm(
+    const char *raw_text,
+    float confidence,
+    uint8_t lang_mode
+);
+
+/* Builds a complete `POST /completion` JSON request body for a local `llama-server` worker
+ * using `localmoco-core`'s model-specific prompt adapter, greedy decoding, prefix KV-cache
+ * reuse (`cache_prompt: true`), and model-specific stop sequences.
+ * `*out_json_body` is an owned UTF-8 string that must be freed with `localmoco_string_free`. */
+bool localmoco_build_llama_completion_request(
+    const char *model_id,
+    const char *raw_text,
+    const char *app_id,
+    const char *app_name,
+    const char *surrounding_text,
+    const char *window_title,
+    const char *vocabulary_hints,
+    uint8_t lang_mode,
+    uint32_t max_tokens,
+    char **out_json_body
+);
+
 #ifdef __cplusplus
 }
 #endif

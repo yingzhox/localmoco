@@ -391,39 +391,40 @@ mod tests {
     fn install_verifies_checksum_atomically_and_rejects_mismatch_without_residue() {
         let dir = TempDirGuard::new("install");
         let store = ModelStore::new(dir.0.clone());
-        let parakeet = find_model("parakeet-redux-coreml").expect("parakeet");
+        // Use an unpinned catalog entry so this test exercises caller-supplied checksums.
+        let unpinned = find_model("whisper-tiny-multilingual").expect("whisper-tiny");
 
-        let payload = b"synthetic-parakeet-weights-payload";
+        let payload = b"synthetic-whisper-weights-payload";
         let digest = sha256_hex(payload);
 
         // Rejects installing without any expected checksum (never promotes unverified bytes).
         let unverified_err = store
-            .install_from_reader(parakeet, &payload[..], None)
+            .install_from_reader(unpinned, &payload[..], None)
             .expect_err("unverified install must fail");
         assert!(matches!(unverified_err, CoreError::EngineFailure(_)));
         assert_eq!(
-            store.status(parakeet).expect("status"),
+            store.status(unpinned).expect("status"),
             ModelInstallStatus::Missing
         );
 
         // Wrong checksum must fail and leave no file behind.
         let wrong_digest = "0".repeat(64);
         let err = store
-            .install_from_reader(parakeet, &payload[..], Some(&wrong_digest))
+            .install_from_reader(unpinned, &payload[..], Some(&wrong_digest))
             .expect_err("checksum mismatch");
         assert!(matches!(err, CoreError::ChecksumMismatch { .. }));
         assert_eq!(
-            store.status(parakeet).expect("status"),
+            store.status(unpinned).expect("status"),
             ModelInstallStatus::Missing
         );
         assert_eq!(store.total_cached_bytes(), 0);
 
         // Valid checksum installs cleanly and reports Installed.
         let installed_path = store
-            .install_from_reader(parakeet, &payload[..], Some(&digest))
+            .install_from_reader(unpinned, &payload[..], Some(&digest))
             .expect("install ok");
         assert_eq!(
-            store.status(parakeet).expect("status"),
+            store.status(unpinned).expect("status"),
             ModelInstallStatus::Installed {
                 path: installed_path,
                 size_bytes: payload.len() as u64,
@@ -432,18 +433,18 @@ mod tests {
         assert_eq!(store.total_cached_bytes(), payload.len() as u64);
 
         // Removal deletes the cached directory.
-        assert!(store.remove(parakeet.id).expect("remove"));
-        assert!(!store.remove(parakeet.id).expect("second remove"));
+        assert!(store.remove(unpinned.id).expect("remove"));
+        assert!(!store.remove(unpinned.id).expect("second remove"));
         assert_eq!(store.total_cached_bytes(), 0);
 
         // File-based install streams from an existing temp file and verifies checksum.
         let staged = dir.0.join("download.tmp");
         fs::write(&staged, payload).expect("write temp download");
         let installed_from_file = store
-            .install_from_file(parakeet, &staged, Some(&digest))
+            .install_from_file(unpinned, &staged, Some(&digest))
             .expect("install from file ok");
         assert_eq!(
-            store.status(parakeet).expect("status after file install"),
+            store.status(unpinned).expect("status after file install"),
             ModelInstallStatus::Installed {
                 path: installed_from_file,
                 size_bytes: payload.len() as u64,
@@ -479,6 +480,8 @@ mod tests {
             active_ram_mb: 16,
             typical_latency_ms: 50,
             license: "MIT",
+            download_url: None,
+            mirror_enabled: false,
             sha256: Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"), // sha256("abc")
             metrics: None,
         };

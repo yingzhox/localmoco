@@ -22,6 +22,7 @@ final class DictationCoordinator {
     let appState: LocalmocoAppState
     let permissions: PermissionsManager
     private let coreSession = LocalmocoCoreSession()
+    private let llamaCleanupRunner = LocalLlamaCleanupRunner()
     private let speechEngine = AppleOnDeviceSpeechEngine()
     #if compiler(>=6.2)
     private let modernSpeechStorage: AnyObject? = {
@@ -47,8 +48,9 @@ final class DictationCoordinator {
     private var sessionTask: Task<Void, Never>?
     private var idleUnloadTask: Task<Void, Never>?
 
-    /// Matches `RuntimeMemoryConfig.default().idle_unload_secs` (5 min) in `localmoco-core`.
-    private static let idleUnloadDelaySeconds: Int = 5 * 60
+    /// Matches `RuntimeMemoryConfig.default().idle_unload_secs` (15 min / 900 s) in `localmoco-core`.
+    static let idleUnloadDelaySeconds: Int = 15 * 60
+    static var idleUnloadDelayMinutes: Int { idleUnloadDelaySeconds / 60 }
 
     init(
         appState: LocalmocoAppState,
@@ -112,6 +114,8 @@ final class DictationCoordinator {
         idleUnloadTask?.cancel()
         idleUnloadTask = nil
         cancelDictation(rearmIdleUnload: false)
+        // Signal any running llama-server child synchronously before applicationWillTerminate returns.
+        llamaCleanupRunner.terminateSynchronously()
         hotkeyMonitor.stop()
         appState.isHotkeyActive = false
     }
@@ -275,6 +279,7 @@ final class DictationCoordinator {
 
         let currentSessionID = activeSessionID
         let languageMode = appState.languageMode
+        let cleanupModelID = appState.selectedCleanupModelID
         let vocabularyHints = appState.customVocabulary
         let allowCloudBoost = appState.allowCloudBoost
         let cloudThreshold = Float(appState.cloudEscalationThreshold)
@@ -283,6 +288,7 @@ final class DictationCoordinator {
 
         let finishStarted = Date()
         let coreSession = self.coreSession
+        let llamaRunner = self.llamaCleanupRunner
         let speechEngine = self.speechEngine
         #if compiler(>=6.2)
         let modernStorage = self.modernSpeechStorage
@@ -325,20 +331,34 @@ final class DictationCoordinator {
                 }
 
                 if let speechOut {
-                    let cleanup = LocalmocoCore.cleanupText(
+                    let llmCleaned = await llamaRunner.clean(
+                        modelID: cleanupModelID,
                         rawText: speechOut.text,
                         confidence: speechOut.confidence,
                         context: context,
                         vocabularyHints: vocabularyHints,
-                        languageMode: languageMode,
-                        allowCloudBoost: allowCloudBoost,
-                        cloudThreshold: cloudThreshold
+                        languageMode: languageMode
                     )
-                    result = cleanup.cleanedText.isEmpty
+                    let finalCleaned: String
+                    if let llmCleaned, !llmCleaned.isEmpty {
+                        finalCleaned = llmCleaned
+                    } else {
+                        let fallback = LocalmocoCore.cleanupText(
+                            rawText: speechOut.text,
+                            confidence: speechOut.confidence,
+                            context: context,
+                            vocabularyHints: vocabularyHints,
+                            languageMode: languageMode,
+                            allowCloudBoost: allowCloudBoost,
+                            cloudThreshold: cloudThreshold
+                        )
+                        finalCleaned = fallback.cleanedText
+                    }
+                    result = finalCleaned.isEmpty
                         ? nil
                         : DictationResult(
                             rawText: speechOut.text,
-                            cleanedText: cleanup.cleanedText,
+                            cleanedText: finalCleaned,
                             // Only auto-insert finalized transcripts; incomplete/timed-out hypotheses stay in history.
                             shouldInject: speechOut.isFinal
                         )
@@ -393,6 +413,7 @@ final class DictationCoordinator {
         idleUnloadTask?.cancel()
         let keepWarm = appState.keepCleanupWarm
         let coreSession = self.coreSession
+        let llamaRunner = self.llamaCleanupRunner
         idleUnloadTask = Task {
             if let prerequisite {
                 _ = await prerequisite.value
@@ -402,6 +423,7 @@ final class DictationCoordinator {
             }
             guard !Task.isCancelled else { return }
             _ = await coreSession.unloadIdle()
+            await llamaRunner.unload()
         }
     }
 

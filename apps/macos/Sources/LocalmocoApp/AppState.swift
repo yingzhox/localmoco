@@ -195,6 +195,7 @@ final class LocalmocoAppState {
     var isHUDVisible: Bool = false
     var isHotkeyActive: Bool = false
     var speechAnalyzerAvailable: Bool = false
+    var llamaServerAvailable: Bool = LocalLlamaCleanupRunner.findServerBinary() != nil
     var liveAmplitude: Double = 0.0
 
     // General
@@ -350,8 +351,9 @@ final class LocalmocoAppState {
             languageTag: .englishOnly,
             paramLabel: "350M",
             sizeLabel: "223 MB",
-            runtimeLabel: "Dictation LLM",
-            licenseLabel: "Apache-2.0"
+            runtimeLabel: "llama.cpp Metal",
+            licenseLabel: "Apache-2.0",
+            isLiveRuntimeAvailable: true
         ),
         ModelOption(
             id: "spokenly-cleanup-1",
@@ -359,8 +361,9 @@ final class LocalmocoAppState {
             languageTag: .codeSwitching,
             paramLabel: "600M",
             sizeLabel: "639 MB",
-            runtimeLabel: "Dictation LLM",
-            licenseLabel: "Apache-2.0"
+            runtimeLabel: "llama.cpp Metal",
+            licenseLabel: "Apache-2.0",
+            isLiveRuntimeAvailable: true
         ),
         ModelOption(
             id: "s1-mini-q4",
@@ -368,8 +371,9 @@ final class LocalmocoAppState {
             languageTag: .englishOnly,
             paramLabel: "600M",
             sizeLabel: "484 MB",
-            runtimeLabel: "Dictation LLM",
-            licenseLabel: "S1-mini / Apache-2.0"
+            runtimeLabel: "llama.cpp Metal",
+            licenseLabel: "S1-mini / Apache-2.0",
+            isLiveRuntimeAvailable: true
         ),
         ModelOption(
             id: "openvoice-cleanup-0.6b",
@@ -377,8 +381,9 @@ final class LocalmocoAppState {
             languageTag: .englishOnly,
             paramLabel: "600M",
             sizeLabel: "639 MB",
-            runtimeLabel: "Dictation LLM",
-            licenseLabel: "Apache-2.0"
+            runtimeLabel: "llama.cpp Metal",
+            licenseLabel: "Apache-2.0",
+            isLiveRuntimeAvailable: true
         ),
         ModelOption(
             id: "rules-only",

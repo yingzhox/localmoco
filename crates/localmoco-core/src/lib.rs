@@ -24,8 +24,9 @@ pub use cleanup::{
     AppTone, CleanupPrompt, CleanupPromptFormat, FLOWSCRIBE_SYSTEM_PROMPT, FormattedCleanupPrompt,
     HybridCleanupEngine, PLAIN_CLEANUP_SYSTEM_PROMPT, QWEN3_NO_THINK_PREFILL,
     RuleBasedCleanupEngine, S1_MINI_SYSTEM_PROMPT, STATIC_CLEANUP_SYSTEM_PROMPT,
-    build_cleanup_prompt, build_cleanup_prompt_for_model, cleanup_prompt_format_for_model,
-    infer_app_tone, sanitize_llm_cleanup_output,
+    build_cleanup_prompt, build_cleanup_prompt_for_model, build_llama_completion_payload,
+    build_llama_server_args, cleanup_prompt_format_for_model, infer_app_tone,
+    sanitize_llm_cleanup_output, should_use_cleanup_fast_path,
 };
 pub use config::{
     AppConfig, AudioFrontendConfig, ConfigDiagnostic, DiagnosticSeverity, HudPlacement,

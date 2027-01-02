@@ -2,8 +2,11 @@
 //! and hybrid LLM routing.
 
 use std::fmt::Write as _;
+use std::path::Path;
 
-use crate::engine::{CleanupEngine, CleanupRequest};
+use crate::config::RuntimeMemoryConfig;
+use crate::context::ActiveAppContext;
+use crate::engine::{CleanupEngine, CleanupRequest, CleanupRoute};
 use crate::error::CoreError;
 use crate::models::LanguagePreference;
 
@@ -181,6 +184,88 @@ pub fn build_cleanup_prompt_for_model(
             }
         }
     }
+}
+
+/// Returns `true` when `raw_text` can safely bypass the local cleanup LLM and take the `<1 ms`
+/// deterministic [`RuleBasedCleanupEngine`] fast path.
+#[must_use]
+pub fn should_use_cleanup_fast_path(
+    raw_text: &str,
+    confidence: f32,
+    language: &LanguagePreference,
+) -> bool {
+    let context = ActiveAppContext::default();
+    let request = CleanupRequest {
+        raw_text,
+        confidence,
+        context: &context,
+        language,
+        route: CleanupRoute::Local,
+    };
+    HybridCleanupEngine::<RuleBasedCleanupEngine>::qualifies_for_fast_path(&request)
+}
+
+/// Builds the verified `llama-server` CLI arguments for a local loopback (`127.0.0.1`) cleanup
+/// worker using [`RuntimeMemoryConfig`] defaults measured on Apple Silicon (`docs/benchmarks.md`).
+#[must_use]
+pub fn build_llama_server_args(
+    model_path: &Path,
+    port: u16,
+    memory: &RuntimeMemoryConfig,
+) -> Vec<String> {
+    let mut args = vec![
+        "--model".to_string(),
+        model_path.to_string_lossy().into_owned(),
+        "--host".to_string(),
+        "127.0.0.1".to_string(),
+        "--port".to_string(),
+        port.to_string(),
+        "--ctx-size".to_string(),
+        memory.cleanup_ctx_tokens.max(128).to_string(),
+        "--n-gpu-layers".to_string(),
+        "99".to_string(),
+        "--threads".to_string(),
+        "4".to_string(),
+        "--no-webui".to_string(),
+        "--log-disable".to_string(),
+    ];
+    if memory.cleanup_kv_quant_q8 {
+        args.extend([
+            "--cache-type-k".to_string(),
+            "q8_0".to_string(),
+            "--cache-type-v".to_string(),
+            "q8_0".to_string(),
+            "--flash-attn".to_string(),
+            "on".to_string(),
+        ]);
+    }
+    if !memory.use_mmap_with_metal {
+        args.push("--no-mmap".to_string());
+    }
+    args
+}
+
+/// Serializes a `POST /completion` JSON request body for a local `llama-server` worker with
+/// greedy decoding (`temperature: 0.0`), prefix KV-cache reuse (`cache_prompt: true`), and
+/// model-specific stop sequences.
+#[must_use]
+pub fn build_llama_completion_payload(prompt: &FormattedCleanupPrompt, max_tokens: u32) -> String {
+    let capped_tokens = max_tokens.clamp(16, 512);
+    let mut out = String::with_capacity(prompt.rendered_completion.len() + 192);
+    out.push_str("{\"prompt\":");
+    write_json_string(&mut out, &prompt.rendered_completion);
+    let _ = write!(
+        out,
+        ",\"n_predict\":{capped_tokens},\"temperature\":0.0,\"cache_prompt\":true,\"stream\":false,\"stop\":["
+    );
+    for (idx, stop) in prompt.stop_sequences.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        write_json_string(&mut out, stop);
+    }
+    out.push_str("]}");
+    out
 }
 
 /// Strips a recognized leading `<think>...</think>` reasoning envelope from a local LLM cleanup
@@ -1427,5 +1512,50 @@ mod tests {
             sanitize_llm_cleanup_output("<think>plan</think>\nKeep literal <think> tags."),
             Some("Keep literal <think> tags.".to_string())
         );
+    }
+
+    #[test]
+    fn llama_server_args_and_completion_payload_encode_verified_memory_defaults() {
+        let memory = RuntimeMemoryConfig::default();
+        let args = build_llama_server_args(Path::new("/tmp/flowscribe.bin"), 43123, &memory);
+        assert!(args.windows(2).any(|w| w == ["--host", "127.0.0.1"]));
+        assert!(args.windows(2).any(|w| w == ["--port", "43123"]));
+        assert!(args.windows(2).any(|w| w == ["--ctx-size", "512"]));
+        assert!(args.windows(2).any(|w| w == ["--cache-type-k", "q8_0"]));
+        assert!(args.windows(2).any(|w| w == ["--flash-attn", "on"]));
+        assert!(!args.iter().any(|a| a == "--no-mmap"));
+
+        let ctx = ActiveAppContext {
+            app_id: "com.tinyspeck.slackmacgap".to_string(),
+            app_name: "Slack".to_string(),
+            surrounding_text: None,
+            vocabulary_hints: vec!["Localmoco".to_string()],
+        };
+        let lang = LanguagePreference::Single("en".to_string());
+        let req = CleanupRequest {
+            raw_text: "uh meet at 3 no wait 4 pm",
+            confidence: 0.92,
+            context: &ctx,
+            language: &lang,
+            route: CleanupRoute::Local,
+        };
+        let prompt = build_cleanup_prompt_for_model("flowscribe-350m-q4", &req);
+        let payload = build_llama_completion_payload(&prompt, 128);
+        assert!(payload.contains("\"n_predict\":128"));
+        assert!(payload.contains("\"temperature\":0.0"));
+        assert!(payload.contains("\"cache_prompt\":true"));
+        assert!(payload.contains("\"stream\":false"));
+        assert!(payload.contains("\"stop\":[\"<|end_of_text|>\"]"));
+
+        assert!(should_use_cleanup_fast_path(
+            "looks good to me",
+            0.96,
+            &lang
+        ));
+        assert!(!should_use_cleanup_fast_path(
+            "uh meet at 3 no wait 4 pm",
+            0.96,
+            &lang
+        ));
     }
 }

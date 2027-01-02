@@ -59,6 +59,46 @@ actor LocalLlamaCleanupRunner {
         let body: Data
     }
 
+    /// Lock-protected file descriptor handle allowing Swift `withTaskCancellationHandler` to wake
+    /// a blocking `connect`/`send`/`recv` immediately via `shutdown(fd, SHUT_RDWR)` without
+    /// racing `close(fd)` or terminating the shared `llama-server` worker.
+    private final class CancelableSocket: @unchecked Sendable {
+        private let lock = NSLock()
+        private var fd: Int32 = -1
+        private var cancelled = false
+
+        func attach(_ fd: Int32) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            if cancelled {
+                return false
+            }
+            self.fd = fd
+            return true
+        }
+
+        func detach() {
+            lock.lock()
+            fd = -1
+            lock.unlock()
+        }
+
+        var isCancelled: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return cancelled
+        }
+
+        func cancel() {
+            lock.lock()
+            defer { lock.unlock() }
+            cancelled = true
+            if fd >= 0 {
+                _ = Darwin.shutdown(fd, SHUT_RDWR)
+            }
+        }
+    }
+
     /// Lock-protected child process registry that closes permanently on final app shutdown and
     /// sends `SIGTERM` while holding the lock so no child can escape `applicationWillTerminate`.
     private final class ProcessRegistry: @unchecked Sendable {
@@ -195,17 +235,23 @@ actor LocalLlamaCleanupRunner {
             return nil
         }
 
-        let response = await Task.detached(priority: .userInitiated) {
-            Self.sendPeerVerifiedLoopbackHTTP(
-                method: "POST",
-                path: "/completion",
-                port: worker.port,
-                expectedPeerPID: worker.pid,
-                apiKey: worker.apiKey,
-                body: bodyData,
-                timeoutSeconds: 3
-            )
-        }.value
+        let socketHandle = CancelableSocket()
+        let response = await withTaskCancellationHandler {
+            await Task.detached(priority: .userInitiated) {
+                Self.sendPeerVerifiedLoopbackHTTP(
+                    method: "POST",
+                    path: "/completion",
+                    port: worker.port,
+                    expectedPeerPID: worker.pid,
+                    apiKey: worker.apiKey,
+                    body: bodyData,
+                    timeoutSeconds: 3,
+                    cancelHandle: socketHandle
+                )
+            }.value
+        } onCancel: {
+            socketHandle.cancel()
+        }
 
         guard let response else {
             if !worker.process.isRunning {
@@ -380,17 +426,23 @@ actor LocalLlamaCleanupRunner {
             }
             // Perform a peer-verified connected HTTP health probe: the connected TCP 4-tuple is
             // checked against `childPID` in the macOS kernel *before* writing the bearer token.
-            let healthResp = await Task.detached(priority: .userInitiated) {
-                Self.sendPeerVerifiedLoopbackHTTP(
-                    method: "GET",
-                    path: "/health",
-                    port: port,
-                    expectedPeerPID: childPID,
-                    apiKey: apiKey,
-                    body: nil,
-                    timeoutSeconds: 1
-                )
-            }.value
+            let healthSocket = CancelableSocket()
+            let healthResp = await withTaskCancellationHandler {
+                await Task.detached(priority: .userInitiated) {
+                    Self.sendPeerVerifiedLoopbackHTTP(
+                        method: "GET",
+                        path: "/health",
+                        port: port,
+                        expectedPeerPID: childPID,
+                        apiKey: apiKey,
+                        body: nil,
+                        timeoutSeconds: 1,
+                        cancelHandle: healthSocket
+                    )
+                }.value
+            } onCancel: {
+                healthSocket.cancel()
+            }
 
             if let healthResp,
                healthResp.statusCode == 200,
@@ -427,11 +479,20 @@ actor LocalLlamaCleanupRunner {
         expectedPeerPID: pid_t,
         apiKey: String,
         body: Data?,
-        timeoutSeconds: Int
+        timeoutSeconds: Int,
+        cancelHandle: CancelableSocket
     ) -> VerifiedHTTPResponse? {
+        guard !cancelHandle.isCancelled else { return nil }
         let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { return nil }
-        defer { Darwin.close(fd) }
+        guard cancelHandle.attach(fd) else {
+            Darwin.close(fd)
+            return nil
+        }
+        defer {
+            cancelHandle.detach()
+            Darwin.close(fd)
+        }
 
         // Prevent SIGPIPE if the child exits mid-write.
         var noSigPipe: Int32 = 1
@@ -487,6 +548,7 @@ actor LocalLlamaCleanupRunner {
         // Wait briefly if `llama-server`'s accept loop hasn't dequeued the socket yet.
         var verified = false
         for _ in 0 ..< 10 {
+            if cancelHandle.isCancelled { return nil }
             if isChildProcessPeerOfConnection(
                 pid: expectedPeerPID,
                 serverPort: port,
@@ -497,7 +559,7 @@ actor LocalLlamaCleanupRunner {
             }
             usleep(2_000)
         }
-        guard verified else { return nil }
+        guard verified, !cancelHandle.isCancelled else { return nil }
 
         let payload = body ?? Data()
         var header = "\(method) \(path) HTTP/1.1\r\n"

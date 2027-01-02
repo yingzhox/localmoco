@@ -14,8 +14,8 @@ use localmoco_core::{
     DictationSession, EnergyVad, FrameChunker, HybridCleanupEngine, LanguagePreference,
     MetricSource, ModelInstallStatus, ModelStore, PrivacyPolicy, RuleBasedCleanupEngine,
     SilenceTimeoutTurnDetector, TranscriptChunk, TranscriptionEngine, TurnDecision,
-    build_cleanup_prompt_for_model, check_language_compatibility, find_model,
-    merge_vocabulary_hints, sanitize_llm_cleanup_output,
+    build_cleanup_prompt_for_model, build_llama_completion_payload, check_language_compatibility,
+    find_model, merge_vocabulary_hints, sanitize_llm_cleanup_output, should_use_cleanup_fast_path,
 };
 
 #[cfg(test)]
@@ -1312,6 +1312,107 @@ pub unsafe extern "C" fn localmoco_model_download_info(
     .unwrap_or(false)
 }
 
+/// Returns `true` when `raw_text` qualifies for the `<1 ms` deterministic cleanup fast path
+/// and can safely bypass the local cleanup LLM.
+///
+/// # Safety
+/// `raw_text` must be null or a valid NUL-terminated C string.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn localmoco_cleanup_should_bypass_llm(
+    raw_text: *const c_char,
+    confidence: f32,
+    lang_mode: u8,
+) -> bool {
+    catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: `raw_text` is null-checked inside `c_str_to_string`.
+        let Some(raw) = (unsafe { c_str_to_string(raw_text) }) else {
+            return false;
+        };
+        let language = decode_language_mode(lang_mode);
+        should_use_cleanup_fast_path(&raw, confidence.clamp(0.0, 1.0), &language)
+    }))
+    .unwrap_or(false)
+}
+
+/// Builds a complete `POST /completion` JSON request body for a local `llama-server` worker.
+///
+/// Always initializes `*out_json_body = NULL` before returning `false` on error.
+///
+/// # Safety
+/// String input pointers must each be null or valid NUL-terminated C strings.
+/// `out_json_body`, when non-null, must be a valid writable pointer; any non-null string written
+/// to it must be freed with [`localmoco_string_free`].
+#[allow(unsafe_code, clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn localmoco_build_llama_completion_request(
+    model_id: *const c_char,
+    raw_text: *const c_char,
+    app_id: *const c_char,
+    app_name: *const c_char,
+    surrounding_text: *const c_char,
+    window_title: *const c_char,
+    vocabulary_hints: *const c_char,
+    lang_mode: u8,
+    max_tokens: u32,
+    out_json_body: *mut *mut c_char,
+) -> bool {
+    catch_unwind(AssertUnwindSafe(|| {
+        if !out_json_body.is_null() {
+            // SAFETY: Caller guarantees `out_json_body` is writable when non-null.
+            unsafe {
+                *out_json_body = ptr::null_mut();
+            }
+        }
+
+        // SAFETY: String pointers are null-checked inside `c_str_to_string`.
+        let Some(id) = (unsafe { c_str_to_string(model_id) }) else {
+            return false;
+        };
+        let Some(raw) = (unsafe { c_str_to_string(raw_text) }) else {
+            return false;
+        };
+        let custom_vocab: Vec<String> =
+            if let Some(raw_hints) = unsafe { c_str_to_string(vocabulary_hints) } {
+                raw_hints
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty())
+                    .map(ToOwned::to_owned)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+        let title = unsafe { c_str_to_string(window_title) };
+        let merged_hints = merge_vocabulary_hints(&custom_vocab, title.as_deref());
+
+        let context = ActiveAppContext {
+            app_id: unsafe { c_str_to_string(app_id) }.unwrap_or_default(),
+            app_name: unsafe { c_str_to_string(app_name) }.unwrap_or_default(),
+            surrounding_text: unsafe { c_str_to_string(surrounding_text) },
+            vocabulary_hints: merged_hints,
+        };
+        let language = decode_language_mode(lang_mode);
+        let request = CleanupRequest {
+            raw_text: &raw,
+            confidence: 0.90,
+            context: &context,
+            language: &language,
+            route: CleanupRoute::Local,
+        };
+
+        let formatted = build_cleanup_prompt_for_model(&id, &request);
+        let json_body = build_llama_completion_payload(&formatted, max_tokens);
+
+        // SAFETY: `out_json_body` is null-checked inside `write_owned_c_string`.
+        unsafe {
+            write_owned_c_string(out_json_body, &json_body);
+        }
+        true
+    }))
+    .unwrap_or(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1873,6 +1974,49 @@ mod tests {
             assert!(urls_ptr.is_null());
             assert!(sha_ptr.is_null());
             assert_eq!(size_mb, 0);
+        }
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn c_abi_checks_llm_bypass_and_builds_llama_completion_request() {
+        let short_clean = CString::new("looks good to me").expect("short");
+        let self_corr = CString::new("uh meet at 3 no wait 4 pm").expect("self_corr");
+        let model = CString::new("flowscribe-350m-q4").expect("model");
+        let app_id = CString::new("com.tinyspeck.slackmacgap").expect("app_id");
+        let app_name = CString::new("Slack").expect("app_name");
+        let mut json_ptr: *mut c_char = ptr::null_mut();
+
+        unsafe {
+            assert!(localmoco_cleanup_should_bypass_llm(
+                short_clean.as_ptr(),
+                0.96,
+                LANG_ENGLISH
+            ));
+            assert!(!localmoco_cleanup_should_bypass_llm(
+                self_corr.as_ptr(),
+                0.96,
+                LANG_ENGLISH
+            ));
+
+            assert!(localmoco_build_llama_completion_request(
+                model.as_ptr(),
+                self_corr.as_ptr(),
+                app_id.as_ptr(),
+                app_name.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                LANG_ENGLISH,
+                128,
+                &raw mut json_ptr,
+            ));
+            assert!(!json_ptr.is_null());
+            let body = CStr::from_ptr(json_ptr).to_string_lossy().into_owned();
+            assert!(body.contains("\"cache_prompt\":true"));
+            assert!(body.contains("\"n_predict\":128"));
+            assert!(body.contains("<|end_of_text|>"));
+            localmoco_string_free(json_ptr);
         }
     }
 }

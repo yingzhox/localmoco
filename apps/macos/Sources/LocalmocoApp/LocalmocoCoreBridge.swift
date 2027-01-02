@@ -407,6 +407,63 @@ enum LocalmocoCore {
             downloadSizeMB: Int(sizeMB)
         )
     }
+
+    static func shouldBypassCleanupLLM(
+        rawText: String,
+        confidence: Float,
+        languageMode: LanguageModeOption
+    ) -> Bool {
+        rawText.withCString { rawPtr in
+            localmoco_cleanup_should_bypass_llm(rawPtr, confidence, languageMode.ffiCode)
+        }
+    }
+
+    static func buildLlamaCompletionRequest(
+        modelID: String,
+        rawText: String,
+        context: LocalAppContext,
+        vocabularyHints: [String] = [],
+        languageMode: LanguageModeOption,
+        maxTokens: UInt32 = 160
+    ) -> String? {
+        var jsonPtr: UnsafeMutablePointer<CChar>?
+        let joinedHints: String? = vocabularyHints.isEmpty ? nil : vocabularyHints.joined(separator: "\n")
+
+        let ok = modelID.withCString { modelPtr in
+            rawText.withCString { rawPtr in
+                context.appID.withCString { appIDPtr in
+                    context.appName.withCString { appNamePtr in
+                        withOptionalCString(context.surroundingText) { surroundingPtr in
+                            withOptionalCString(context.windowTitle) { windowTitlePtr in
+                                withOptionalCString(joinedHints) { hintsPtr in
+                                    localmoco_build_llama_completion_request(
+                                        modelPtr,
+                                        rawPtr,
+                                        appIDPtr,
+                                        appNamePtr,
+                                        surroundingPtr,
+                                        windowTitlePtr,
+                                        hintsPtr,
+                                        languageMode.ffiCode,
+                                        maxTokens,
+                                        &jsonPtr
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        defer {
+            if let jsonPtr {
+                localmoco_string_free(jsonPtr)
+            }
+        }
+
+        guard ok, let jsonPtr else { return nil }
+        return String(cString: jsonPtr)
+    }
 }
 
 /// Thread-safe RAII actor wrapping an opaque Rust `LocalmocoSessionHandle`.

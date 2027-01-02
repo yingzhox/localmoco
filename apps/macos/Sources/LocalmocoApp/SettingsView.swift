@@ -497,6 +497,7 @@ struct SettingsView: View {
     }
 
     private func refreshModelCacheStatuses() async {
+        appState.llamaServerAvailable = LocalLlamaCleanupRunner.findServerBinary() != nil
         await modelCache.refresh(modelIDs: allManagedModelIDs)
     }
 
@@ -513,7 +514,14 @@ struct SettingsView: View {
 
             VStack(spacing: 0) {
                 ForEach(Array(models.enumerated()), id: \.element.id) { index, model in
-                    let canSelect = selectedID != nil && model.isLiveRuntimeAvailable
+                    let isLlamaCleanup = model.runtimeLabel == "llama.cpp Metal"
+                    let isInstalledOnDisk: Bool = {
+                        if case .installed = modelCache.statuses[model.id] { return true }
+                        return false
+                    }()
+                    let isRuntimeReady = model.isLiveRuntimeAvailable
+                        && (!isLlamaCleanup || (appState.llamaServerAvailable && isInstalledOnDisk))
+                    let canSelect = selectedID != nil && isRuntimeReady
                     let isSelected = canSelect && selectedID?.wrappedValue == model.id
                     let verdict = model.compatibility(with: appState.languageMode)
 
@@ -542,12 +550,11 @@ struct SettingsView: View {
                                             .padding(.vertical, 2)
                                             .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
                                     } else if let cacheStatus = modelCache.statuses[model.id] {
-                                        let badgeText = (!model.isLiveRuntimeAvailable && {
-                                            if case .installed = cacheStatus { return true }
-                                            return false
-                                        }())
-                                            ? "\(cacheStatus.displayLabel) · Cache only"
-                                            : cacheStatus.displayLabel
+                                        let badgeText: String = if !model.isLiveRuntimeAvailable && isInstalledOnDisk {
+                                            "\(cacheStatus.displayLabel) · Cache only"
+                                        } else {
+                                            cacheStatus.displayLabel
+                                        }
                                         Text(badgeText)
                                             .font(.system(size: 11))
                                             .foregroundStyle(cacheStatusColor(for: cacheStatus, palette: palette))
@@ -555,7 +562,14 @@ struct SettingsView: View {
                                             .padding(.vertical, 2)
                                             .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
                                     }
-                                    if !model.isLiveRuntimeAvailable && selectedID != nil {
+                                    if isLlamaCleanup && !appState.llamaServerAvailable {
+                                        Text("Needs llama.cpp")
+                                            .font(.system(size: 11))
+                                            .foregroundStyle(palette.statusWarning)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(Color.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                    } else if !model.isLiveRuntimeAvailable && selectedID != nil {
                                         Text("Runner pending")
                                             .font(.system(size: 11))
                                             .foregroundStyle(palette.textMuted)
@@ -615,6 +629,9 @@ struct SettingsView: View {
                         {
                             Button("Remove") {
                                 let allIDs = allManagedModelIDs
+                                if appState.selectedCleanupModelID == model.id {
+                                    appState.selectedCleanupModelID = "rules-only"
+                                }
                                 Task { await modelCache.remove(modelID: model.id, allModelIDs: allIDs) }
                             }
                             .buttonStyle(.plain)

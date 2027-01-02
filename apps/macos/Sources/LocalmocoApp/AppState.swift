@@ -196,7 +196,6 @@ final class LocalmocoAppState {
     var isHotkeyActive: Bool = false
     var speechAnalyzerAvailable: Bool = false
     var llamaServerAvailable: Bool = LocalLlamaCleanupRunner.findServerBinary() != nil
-    var onnxRuntimeAvailable: Bool = LocalmocoCore.isOnnxRuntimeAvailable
     var liveAmplitude: Double = 0.0
 
     // General

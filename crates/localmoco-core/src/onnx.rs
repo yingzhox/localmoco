@@ -530,20 +530,24 @@ impl<S: OnnxSession> SileroVadOnnx<S> {
             }
         }
 
-        // Before the first 512-sample chunk has been evaluated (e.g. initial 30 ms / 480-sample
-        // frame), pass the audio through as hangover speech so the start of an utterance is never
-        // clipped while buffering the first Silero window.
-        if !saw_chunk && self.chunks_evaluated == 0 {
-            self.last_in_hangover = true;
-            return Ok(VadState::Speech);
+        // If the caller fed a sub-512-sample frame and no 512-sample Silero window completed yet,
+        // avoid gating off voiced speech on a stale silence probability: pass frames with speech
+        // energy through as hangover speech while keeping quiet silence gated.
+        if !saw_chunk {
+            #[allow(clippy::cast_precision_loss)]
+            let rms = (frame.samples.iter().map(|&s| s * s).sum::<f32>()
+                / (frame.samples.len() as f32))
+                .sqrt();
+            if rms >= 0.005 {
+                self.last_in_hangover = true;
+                return Ok(VadState::Speech);
+            }
+            self.last_in_hangover = false;
+            return Ok(VadState::Silence);
         }
 
-        let prob = if saw_chunk {
-            self.last_probability = max_prob;
-            max_prob
-        } else {
-            self.last_probability
-        };
+        self.last_probability = max_prob;
+        let prob = max_prob;
 
         if prob >= self.threshold {
             self.remaining_hangover = self.hangover_frames;
@@ -705,15 +709,21 @@ impl<S: OnnxSession> TurnDetector for SmartTurnOnnx<S> {
     }
 
     fn evaluate(&mut self, input: &TurnEvaluationInput<'_>) -> Result<TurnDecision, CoreError> {
-        if input.speech_duration_ms < self.min_speech_ms {
-            return Ok(TurnDecision::Incomplete {
-                completion_probability: 0.0,
+        // Allow short utterances (>= SilenceTimeoutTurnDetector::DEFAULT_MIN_SPEECH_MS = 200 ms)
+        // to finalize once trailing silence exceeds the configured timeout, while reserving
+        // semantic Smart Turn ONNX inference for turns with at least `min_speech_ms` (250 ms).
+        if input.speech_duration_ms
+            >= crate::audio::SilenceTimeoutTurnDetector::DEFAULT_MIN_SPEECH_MS
+            && input.trailing_silence_ms >= self.fallback_silence_timeout_ms
+        {
+            return Ok(TurnDecision::Complete {
+                completion_probability: 1.0,
             });
         }
 
-        if input.trailing_silence_ms >= self.fallback_silence_timeout_ms {
-            return Ok(TurnDecision::Complete {
-                completion_probability: 1.0,
+        if input.speech_duration_ms < self.min_speech_ms {
+            return Ok(TurnDecision::Incomplete {
+                completion_probability: 0.0,
             });
         }
 
@@ -912,6 +922,17 @@ mod tests {
             .expect("evaluate incomplete");
         assert!(!inc_decision.is_complete());
         assert!((inc_decision.completion_probability() - 0.12).abs() < 1e-5);
+
+        // Short 240 ms utterance (< 250 ms semantic minimum, >= 200 ms timeout minimum) must still
+        // finalize on trailing silence timeout without hanging indefinitely.
+        let short_timeout = incomplete
+            .evaluate(&TurnEvaluationInput {
+                recent_audio: &audio,
+                trailing_silence_ms: 1_500,
+                speech_duration_ms: 240,
+            })
+            .expect("evaluate short timeout");
+        assert!(short_timeout.is_complete());
 
         detector.unload();
         assert!(!detector.is_loaded());

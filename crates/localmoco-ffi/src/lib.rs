@@ -53,7 +53,11 @@ const METRIC_SOURCE_REFERENCE: u8 = 1;
 const METRIC_SOURCE_BASELINE: u8 = 2;
 const METRIC_SOURCE_NONE: u8 = 255;
 
+/// Default frame duration for energy VAD (`480` samples @ 16 kHz).
 const DEFAULT_FRAME_MS: u32 = 30;
+/// Exact frame duration for Silero VAD v6 (`512` samples @ 16 kHz) so every frame is classified
+/// immediately without sub-window buffering delay.
+const SILERO_FRAME_MS: u32 = 32;
 
 static CORE_VERSION_CSTR: &[u8] = concat!(env!("CARGO_PKG_VERSION"), "\0").as_bytes();
 
@@ -348,12 +352,13 @@ pub struct LocalmocoSessionHandle {
         FfiTurnDetector,
     >,
     chunker: FrameChunker,
+    frame_ms: u32,
     frontend: AudioFrontendConfig,
 }
 
 impl LocalmocoSessionHandle {
     fn reset_audio(&mut self) {
-        self.chunker = FrameChunker::new(default_sample_rate_hz(), DEFAULT_FRAME_MS);
+        self.chunker = FrameChunker::new(default_sample_rate_hz(), self.frame_ms);
     }
 }
 
@@ -551,6 +556,7 @@ pub extern "C" fn localmoco_session_new() -> *mut LocalmocoSessionHandle {
             ))
             .with_vad_gating(true),
             chunker: FrameChunker::new(default_sample_rate_hz(), DEFAULT_FRAME_MS),
+            frame_ms: DEFAULT_FRAME_MS,
             frontend: AudioFrontendConfig::default(),
         };
         Box::into_raw(Box::new(handle))
@@ -624,7 +630,7 @@ pub unsafe extern "C" fn localmoco_session_configure_frontend_v2(
         let store = unsafe { c_str_to_path(cache_dir) }
             .ok()
             .map(ModelStore::new);
-        let ort_ready = ort_loader::is_available();
+        let ort_ready = (neural_vad_enabled || smart_turn_enabled) && ort_loader::is_available();
 
         let installed_silero = if neural_vad_enabled && ort_ready {
             store.as_ref().and_then(|s| {
@@ -639,6 +645,8 @@ pub unsafe extern "C" fn localmoco_session_configure_frontend_v2(
         };
 
         if let Some(model_path) = installed_silero {
+            state.frame_ms = SILERO_FRAME_MS;
+            state.reset_audio();
             state.session.set_vad(FfiVad::Silero {
                 onnx: Box::new(SileroVadOnnx::lazy(
                     move || ort_loader::DynamicOrtSession::from_file(&model_path, 2),
@@ -648,6 +656,8 @@ pub unsafe extern "C" fn localmoco_session_configure_frontend_v2(
                 failed: false,
             });
         } else {
+            state.frame_ms = DEFAULT_FRAME_MS;
+            state.reset_audio();
             state
                 .session
                 .set_vad(FfiVad::Energy(EnergyVad::new(clamped_sensitivity, 6)));
@@ -725,6 +735,8 @@ pub unsafe extern "C" fn localmoco_session_configure_frontend(
         state.frontend.smart_turn_enabled = smart_turn_enabled;
         state.frontend.vad_sensitivity = clamped_sensitivity;
         state.frontend.silence_timeout_ms = silence_timeout_ms;
+        state.frame_ms = DEFAULT_FRAME_MS;
+        state.reset_audio();
         state
             .session
             .set_vad(FfiVad::Energy(EnergyVad::new(clamped_sensitivity, 6)));
@@ -2657,6 +2669,20 @@ mod tests {
             fallback: SilenceTimeoutTurnDetector::new(800, 250),
             failed: false,
         };
+        assert_eq!(turn.id(), "smart-turn-v3");
+        // First evaluate below the 800 ms timeout so SmartTurnOnnx actually invokes the failing
+        // lazy factory, latches `failed = true`, and delegates to SilenceTimeoutTurnDetector.
+        let early = turn
+            .evaluate(&TurnEvaluationInput {
+                recent_audio: &loud,
+                trailing_silence_ms: 350,
+                speech_duration_ms: 500,
+            })
+            .expect("fallback turn detector must handle lazy ONNX error");
+        assert!(!early.is_complete());
+        assert_eq!(turn.id(), "silence-timeout");
+
+        // Subsequent evaluation past the timeout must complete via the latched fallback detector.
         let decision = turn
             .evaluate(&TurnEvaluationInput {
                 recent_audio: &loud,

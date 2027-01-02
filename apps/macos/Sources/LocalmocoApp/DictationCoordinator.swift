@@ -48,8 +48,9 @@ final class DictationCoordinator {
     private var sessionTask: Task<Void, Never>?
     private var idleUnloadTask: Task<Void, Never>?
 
-    /// Matches `RuntimeMemoryConfig.default().idle_unload_secs` (5 min) in `localmoco-core`.
-    private static let idleUnloadDelaySeconds: Int = 5 * 60
+    /// Matches `RuntimeMemoryConfig.default().idle_unload_secs` (15 min / 900 s) in `localmoco-core`.
+    static let idleUnloadDelaySeconds: Int = 15 * 60
+    static var idleUnloadDelayMinutes: Int { idleUnloadDelaySeconds / 60 }
 
     init(
         appState: LocalmocoAppState,

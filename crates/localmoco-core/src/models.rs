@@ -354,7 +354,7 @@ const BUILTIN_MODELS: &[ModelDescriptor] = &[
         typical_latency_ms: 17,
         license: "BSD-2-Clause",
         download_url: Some(
-            "https://huggingface.co/pipecat-ai/smart-turn-v3/resolve/main/smart-turn-v3.2-cpu.onnx",
+            "https://huggingface.co/pipecat-ai/smart-turn-v3/resolve/f766f81d3cfdf7737ac64aad813d91bbfd56bf93/smart-turn-v3.2-cpu.onnx",
         ),
         mirror_enabled: true,
         sha256: Some("2bb026316b14a660486a75b1733cd3fbab8c2fd0314dc9af7be49f8cca967e4f"),
@@ -1453,6 +1453,11 @@ mod tests {
                 assert!(
                     url.starts_with("https://"),
                     "model `{}` download_url must use https://",
+                    model.id
+                );
+                assert!(
+                    !url.contains("/resolve/main/"),
+                    "model `{}` download_url must pin an immutable revision instead of /resolve/main/: {url}",
                     model.id
                 );
                 assert!(

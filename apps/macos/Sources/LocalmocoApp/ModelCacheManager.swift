@@ -114,6 +114,12 @@ final class ModelCacheManager {
                     break
                 }
                 lastFailure = error
+                // Stop fallback on local temporary-volume / staging errors (e.g. out of disk space,
+                // read-only volume, or FileManager.moveItem failure) so we don't waste another
+                // full transfer on the same volume or mask the original disk error.
+                if isLocalFileSystemError(error) {
+                    break
+                }
                 continue
             }
 
@@ -205,11 +211,63 @@ final class ModelCacheManager {
         let nsError = error as NSError
         return nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled
     }
+
+    private func isLocalFileSystemError(_ error: Error) -> Bool {
+        if case .localStaging = error as? StreamingDownloadError {
+            return true
+        }
+        let nsError = error as NSError
+        switch nsError.domain {
+        case NSURLErrorDomain:
+            switch nsError.code {
+            case NSURLErrorCannotCreateFile,
+                 NSURLErrorCannotOpenFile,
+                 NSURLErrorCannotCloseFile,
+                 NSURLErrorCannotWriteToFile,
+                 NSURLErrorCannotRemoveFile,
+                 NSURLErrorCannotMoveFile,
+                 NSURLErrorNoPermissionsToReadFile:
+                return true
+            default:
+                break
+            }
+        case NSCocoaErrorDomain:
+            switch nsError.code {
+            case NSFileWriteUnknownError,
+                 NSFileWriteNoPermissionError,
+                 NSFileWriteInvalidFileNameError,
+                 NSFileWriteFileExistsError,
+                 NSFileWriteInapplicableStringEncodingError,
+                 NSFileWriteUnsupportedSchemeError,
+                 NSFileWriteOutOfSpaceError,
+                 NSFileWriteVolumeReadOnlyError,
+                 NSFileNoSuchFileError,
+                 NSFileReadNoPermissionError:
+                return true
+            default:
+                break
+            }
+        case NSPOSIXErrorDomain:
+            switch Int32(nsError.code) {
+            case ENOSPC, EDQUOT, EROFS, EACCES, EPERM, EIO, EXDEV, ENAMETOOLONG, EMFILE, ENFILE:
+                return true
+            default:
+                break
+            }
+        default:
+            break
+        }
+        if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? Error {
+            return isLocalFileSystemError(underlying)
+        }
+        return false
+    }
 }
 
 private enum StreamingDownloadError: LocalizedError {
     case httpStatus(Int)
     case missingFile
+    case localStaging(Error)
 
     var errorDescription: String? {
         switch self {
@@ -217,6 +275,8 @@ private enum StreamingDownloadError: LocalizedError {
             "Server returned HTTP \(code)"
         case .missingFile:
             "Downloaded file was unavailable"
+        case let .localStaging(underlying):
+            "Could not stage downloaded file locally: \(underlying.localizedDescription)"
         }
     }
 }
@@ -301,7 +361,7 @@ private final class StreamingDownloadHandle: NSObject, URLSessionDownloadDelegat
             completedTempURL = destination
             lock.unlock()
         } catch {
-            finish(with: .failure(error))
+            finish(with: .failure(StreamingDownloadError.localStaging(error)))
         }
     }
 

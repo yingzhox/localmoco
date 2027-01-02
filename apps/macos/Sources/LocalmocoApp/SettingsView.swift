@@ -421,7 +421,7 @@ struct SettingsView: View {
             settingsGroup(palette: palette) {
                 toggleRow(
                     "Keep Cleanup Model Warm",
-                    subtitle: "Auto-unloads after 15 minutes idle to stay under 40 MB RAM.",
+                    subtitle: "Auto-unloads after \(DictationCoordinator.idleUnloadDelayMinutes) minutes idle to stay under 40 MB RAM.",
                     isOn: $appState.keepCleanupWarm,
                     palette: palette,
                     showDivider: false

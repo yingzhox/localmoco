@@ -286,16 +286,16 @@ final class LocalmocoAppState {
             name: "Parakeet-Redux 0.6B",
             languageTag: .euMultilingual,
             paramLabel: "600M",
-            sizeLabel: "214 MB",
+            sizeLabel: "177 MB",
             runtimeLabel: "CoreML GPU",
             licenseLabel: "CC-BY-4.0"
         ),
         ModelOption(
-            id: "moonshine-streaming-tiny-en",
-            name: "Moonshine Streaming Tiny",
-            languageTag: .englishOnly,
-            paramLabel: "34M",
-            sizeLabel: "45 MB",
+            id: "sensevoice-small",
+            name: "SenseVoice Small (EN + 中文)",
+            languageTag: .codeSwitching,
+            paramLabel: "234M",
+            sizeLabel: "160 MB",
             runtimeLabel: "ONNX INT8",
             licenseLabel: "MIT"
         ),
@@ -304,72 +304,18 @@ final class LocalmocoAppState {
             name: "Moonshine Streaming Small",
             languageTag: .englishOnly,
             paramLabel: "123M",
-            sizeLabel: "142 MB",
+            sizeLabel: "126 MB",
             runtimeLabel: "ONNX INT8",
             licenseLabel: "MIT"
         ),
         ModelOption(
-            id: "moonshine-v2-en-onnx",
-            name: "Moonshine v2 Medium",
+            id: "moonshine-streaming-tiny-en",
+            name: "Moonshine Streaming Tiny",
             languageTag: .englishOnly,
-            paramLabel: "245M",
-            sizeLabel: "269 MB",
+            paramLabel: "34M",
+            sizeLabel: "39 MB",
             runtimeLabel: "ONNX INT8",
             licenseLabel: "MIT"
-        ),
-        ModelOption(
-            id: "sherpa-zipformer-bilingual-zh-en",
-            name: "Zipformer Bilingual (EN + 中文)",
-            languageTag: .codeSwitching,
-            paramLabel: "65M",
-            sizeLabel: "199 MB",
-            runtimeLabel: "ONNX INT8",
-            licenseLabel: "Apache-2.0"
-        ),
-        ModelOption(
-            id: "parakeet-realtime-eou-120m",
-            name: "Parakeet Realtime EOU",
-            languageTag: .englishOnly,
-            paramLabel: "120M",
-            sizeLabel: "220 MB",
-            runtimeLabel: "CoreML / ANE",
-            licenseLabel: "NVIDIA Open"
-        ),
-        ModelOption(
-            id: "voxnexus-asr-en-24m",
-            name: "VoxNexus-ASR 24M",
-            languageTag: .englishOnly,
-            paramLabel: "24M",
-            sizeLabel: "27 MB",
-            runtimeLabel: "ONNX INT8",
-            licenseLabel: "VoxNexus Community"
-        ),
-        ModelOption(
-            id: "sensevoice-small",
-            name: "SenseVoice Small (EN + 中文)",
-            languageTag: .codeSwitching,
-            paramLabel: "234M",
-            sizeLabel: "240 MB",
-            runtimeLabel: "ONNX INT8",
-            licenseLabel: "MIT"
-        ),
-        ModelOption(
-            id: "phonon-2.5-en",
-            name: "Phonon-2.5 English (High RAM)",
-            languageTag: .englishOnly,
-            paramLabel: "600M",
-            sizeLabel: "158 MB",
-            runtimeLabel: "MLX",
-            licenseLabel: "CC-BY-4.0"
-        ),
-        ModelOption(
-            id: "qwen3-asr-streaming",
-            name: "Qwen3-ASR 0.6B (High RAM)",
-            languageTag: .codeSwitching,
-            paramLabel: "600M",
-            sizeLabel: "410 MB",
-            runtimeLabel: "ONNX INT8",
-            licenseLabel: "Apache-2.0"
         ),
     ]
 
@@ -409,42 +355,6 @@ final class LocalmocoAppState {
             sizeLabel: "639 MB",
             runtimeLabel: "Dictation LLM",
             licenseLabel: "Apache-2.0"
-        ),
-        ModelOption(
-            id: "qwen3-0.6b-q4",
-            name: "Qwen 3 0.6B (Q4)",
-            languageTag: .codeSwitching,
-            paramLabel: "600M",
-            sizeLabel: "397 MB",
-            runtimeLabel: "Local LLM",
-            licenseLabel: "Apache-2.0"
-        ),
-        ModelOption(
-            id: "lfm2-700m-q4",
-            name: "Liquid LFM2 700M (Q4)",
-            languageTag: .multilingual,
-            paramLabel: "700M",
-            sizeLabel: "469 MB",
-            runtimeLabel: "Local LLM",
-            licenseLabel: "LFM Open"
-        ),
-        ModelOption(
-            id: "qwen35-0.8b-q4",
-            name: "Qwen 3.5 0.8B (Q4)",
-            languageTag: .codeSwitching,
-            paramLabel: "800M",
-            sizeLabel: "580 MB",
-            runtimeLabel: "Local LLM",
-            licenseLabel: "Apache-2.0"
-        ),
-        ModelOption(
-            id: "gemma4-e2b-q4",
-            name: "Gemma 4 E2B (Q4)",
-            languageTag: .multilingual,
-            paramLabel: "2B",
-            sizeLabel: "1.3 GB",
-            runtimeLabel: "Local LLM",
-            licenseLabel: "Gemma Terms"
         ),
         ModelOption(
             id: "rules-only",

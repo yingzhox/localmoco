@@ -400,15 +400,17 @@ const BUILTIN_MODELS: &[ModelDescriptor] = &[
         },
         supports_streaming: true,
         param_count_millions: 600,
-        // Verified FluidAudio CoreML bundle on disk (214 MB; raw safetensors 178 MB).
-        download_size_mb: 214,
+        // Verified gzipped CoreML bundle on R2 (177,315,948 B / ~177 MB; 214 MB extracted).
+        download_size_mb: 177,
         // Measured Apple M4 Pro phys_footprint with `.cpuAndGPU` on 120 public clips (Peak RSS: 386 MB).
         active_ram_mb: 287,
         typical_latency_ms: 71,
         license: "CC-BY-4.0",
-        download_url: None,
+        download_url: Some(
+            "https://assets.localmoco.app/v1/models/parakeet-redux-coreml/455fc7cecc775936.tar.gz",
+        ),
         mirror_enabled: false,
-        sha256: None,
+        sha256: Some("455fc7cecc775936774004a7d82e150cc262569d34616f02e5baba2b0e42c4af"),
         metrics: Some(ModelMetrics {
             quality_score: 5,
             speed_score: 5,
@@ -424,15 +426,17 @@ const BUILTIN_MODELS: &[ModelDescriptor] = &[
         language_capability: LanguageCapability::EnglishOnly,
         supports_streaming: true,
         param_count_millions: 34,
-        // Verified moonshine-voice quantized streaming bundle (43.3 MiB / 45.4 MB).
-        download_size_mb: 45,
+        // Verified gzipped moonshine-voice quantized streaming bundle on R2 (38,867,649 B / ~39 MB).
+        download_size_mb: 39,
         // Measured Apple M4 Pro phys_footprint on 120 public clips (Peak RSS: 361 MB).
         active_ram_mb: 292,
         typical_latency_ms: 24,
         license: "MIT",
-        download_url: None,
+        download_url: Some(
+            "https://assets.localmoco.app/v1/models/moonshine-streaming-tiny-en/53909f6ecca53182.tar.gz",
+        ),
         mirror_enabled: false,
-        sha256: None,
+        sha256: Some("53909f6ecca53182d115366bfa5475be5f1efa403b11e093c59ecada320394a9"),
         metrics: Some(ModelMetrics {
             quality_score: 3,
             speed_score: 5,
@@ -448,15 +452,17 @@ const BUILTIN_MODELS: &[ModelDescriptor] = &[
         language_capability: LanguageCapability::EnglishOnly,
         supports_streaming: true,
         param_count_millions: 123,
-        // Verified moonshine-voice quantized small streaming bundle (135.9 MiB / 142.5 MB).
-        download_size_mb: 142,
+        // Verified gzipped INT8 ONNX bundle on R2 (125,660,423 B / ~126 MB).
+        download_size_mb: 126,
         // Measured Apple M4 Pro phys_footprint on 120 public clips up to 15s (Peak RSS: 698 MB).
         active_ram_mb: 462,
         typical_latency_ms: 49,
         license: "MIT",
-        download_url: None,
+        download_url: Some(
+            "https://assets.localmoco.app/v1/models/moonshine-streaming-small-en/1f4f7a6e30709a94.tar.gz",
+        ),
         mirror_enabled: false,
-        sha256: None,
+        sha256: Some("1f4f7a6e30709a94c4117b2e388101655b42c0d307b003272ab92e7dab092e1f"),
         metrics: Some(ModelMetrics {
             quality_score: 4,
             speed_score: 5,
@@ -595,15 +601,17 @@ const BUILTIN_MODELS: &[ModelDescriptor] = &[
         },
         supports_streaming: false,
         param_count_millions: 234,
-        // Verified sherpa-onnx INT8 ONNX bundle (228.5 MiB / 239.6 MB).
-        download_size_mb: 240,
+        // Verified gzipped sherpa-onnx INT8 bundle on R2 (160,306,824 B / ~160 MB; 240 MB extracted).
+        download_size_mb: 160,
         // Measured Apple M4 Pro onnxruntime phys_footprint on <=6s dictation (628 MB peak across 15s clips).
         active_ram_mb: 348,
         typical_latency_ms: 47,
         license: "MIT",
-        download_url: None,
+        download_url: Some(
+            "https://assets.localmoco.app/v1/models/sensevoice-small/1026ba4f2dda3524.tar.gz",
+        ),
         mirror_enabled: false,
-        sha256: None,
+        sha256: Some("1026ba4f2dda35248196402c52a579ca2f1ad92c2ee8a70c7a0e69c66723a54d"),
         metrics: Some(ModelMetrics {
             quality_score: 5,
             speed_score: 5,
@@ -1478,7 +1486,23 @@ mod tests {
                 assert_eq!(model.download_urls(), Vec::<String>::new());
             }
         }
-        assert!(pinned_count >= 10);
+        assert!(pinned_count >= 14);
+
+        for stt_id in [
+            "parakeet-redux-coreml",
+            "sensevoice-small",
+            "moonshine-streaming-small-en",
+            "moonshine-streaming-tiny-en",
+        ] {
+            let stt = find_model(stt_id).unwrap_or_else(|| panic!("{stt_id} exists"));
+            let stt_urls = stt.download_urls();
+            assert_eq!(stt_urls.len(), 1);
+            assert!(
+                stt_urls[0].starts_with("https://assets.localmoco.app/v1/models/")
+                    && stt_urls[0].ends_with(".tar.gz"),
+                "STT bundle `{stt_id}` should point to verified R2 .tar.gz"
+            );
+        }
 
         let flowscribe = find_model("flowscribe-350m-q4").expect("flowscribe exists");
         let urls = flowscribe.download_urls();

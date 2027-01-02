@@ -55,7 +55,7 @@ pub fn plan_audio_chunks(
     let mut start = 0usize;
 
     while start < sample_count {
-        let end = (start + window_samples).min(sample_count);
+        let end = start.saturating_add(window_samples).min(sample_count);
         chunks.push(AudioChunk { start, end });
         if end == sample_count {
             break;
@@ -137,31 +137,66 @@ pub fn merge_bounded_chunk_transcripts(chunks: &[BoundedChunkTranscript]) -> Str
             continue;
         }
 
-        let max_overlap = merged_words
-            .len()
-            .min(next_words.len())
-            .min(prev_tail_overlap)
-            .min(chunk.head_overlap_words)
-            .min(8);
-        let mut overlap = 0usize;
-        for k in (1..=max_overlap).rev() {
+        let prev_limit = merged_words.len().min(prev_tail_overlap);
+        let next_limit = next_words.len().min(chunk.head_overlap_words);
+
+        // First try an exact suffix/prefix match within the overlap bounds.
+        let exact_max = prev_limit.min(next_limit).min(8);
+        let mut best: Option<(usize, usize, usize)> = None; // (anchor_len, trim_prev, trim_next)
+        for k in (1..=exact_max).rev() {
             let suffix = &merged_words[merged_words.len() - k..];
             let prefix = &next_words[..k];
-            let all_match = suffix
-                .iter()
-                .zip(prefix.iter())
-                .all(|(a, b)| normalized_overlap_word(a) == normalized_overlap_word(b));
-            if all_match {
-                overlap = k;
+            if words_match_overlap(suffix, prefix) {
+                best = Some((k, 0, 0));
                 break;
             }
         }
 
-        merged_words.extend(next_words[overlap..].iter().map(|w| (*w).to_string()));
-        prev_tail_overlap = chunk.tail_overlap_words.min(next_words.len());
+        // If no exact edge match succeeded (e.g. a window boundary cut a word into a partial
+        // token at the end of chunk `i` or start of chunk `i+1`), allow trimming at most one
+        // partial edge word on either side provided at least 2 anchor words match inside the
+        // shared overlap interval.
+        if best.is_none() {
+            for (trim_prev, trim_next) in [(1usize, 0usize), (0, 1), (1, 1)] {
+                if prev_limit <= trim_prev || next_limit <= trim_next {
+                    continue;
+                }
+                let max_k = (prev_limit - trim_prev).min(next_limit - trim_next).min(8);
+                for k in (2..=max_k).rev() {
+                    let prev_end = merged_words.len() - trim_prev;
+                    let suffix = &merged_words[prev_end - k..prev_end];
+                    let prefix = &next_words[trim_next..trim_next + k];
+                    if words_match_overlap(suffix, prefix) {
+                        let candidate = (k, trim_prev, trim_next);
+                        if best.is_none_or(|cur| candidate.0 > cur.0) {
+                            best = Some(candidate);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+
+        if let Some((anchor_len, trim_prev, trim_next)) = best {
+            if trim_prev > 0 {
+                merged_words.truncate(merged_words.len() - trim_prev);
+            }
+            let skip_next = trim_next + anchor_len;
+            merged_words.extend(next_words[skip_next..].iter().map(|w| (*w).to_string()));
+        } else {
+            merged_words.extend(next_words.into_iter().map(str::to_string));
+        }
+        prev_tail_overlap = chunk.tail_overlap_words.min(merged_words.len());
     }
 
     merged_words.join(" ")
+}
+
+fn words_match_overlap(suffix: &[String], prefix: &[&str]) -> bool {
+    suffix
+        .iter()
+        .zip(prefix.iter())
+        .all(|(a, b)| normalized_overlap_word(a) == normalized_overlap_word(b))
 }
 
 /// Stitches transcripts produced from overlapping audio chunks by removing duplicated
@@ -185,7 +220,7 @@ pub fn merge_chunk_transcripts<S: AsRef<str>>(chunks: &[S]) -> String {
 
 fn normalized_overlap_word(word: &str) -> String {
     word.trim_matches(|c: char| !c.is_alphanumeric())
-        .to_ascii_lowercase()
+        .to_lowercase()
 }
 
 fn collapse_whitespace(input: &str) -> String {
@@ -320,5 +355,66 @@ mod tests {
             merge_bounded_chunk_transcripts(&overlapping_speech_chunks),
             "Ship before Friday afternoon and test it."
         );
+    }
+
+    #[test]
+    fn merge_bounded_chunk_transcripts_handles_cut_edge_words_and_unicode_case() {
+        // 1. Partial last word in chunk 1 ("docu" cut at window boundary).
+        let partial_last = [
+            BoundedChunkTranscript {
+                text: "Please review the docu".to_string(),
+                head_overlap_words: 0,
+                tail_overlap_words: 3,
+            },
+            BoundedChunkTranscript {
+                text: "review the document tomorrow".to_string(),
+                head_overlap_words: 3,
+                tail_overlap_words: 0,
+            },
+        ];
+        assert_eq!(
+            merge_bounded_chunk_transcripts(&partial_last),
+            "Please review the document tomorrow"
+        );
+
+        // 2. Partial first word in chunk 2 ("se" cut at window start).
+        let partial_first = [
+            BoundedChunkTranscript {
+                text: "Please review the document".to_string(),
+                head_overlap_words: 0,
+                tail_overlap_words: 3,
+            },
+            BoundedChunkTranscript {
+                text: "se review the document tomorrow".to_string(),
+                head_overlap_words: 4,
+                tail_overlap_words: 0,
+            },
+        ];
+        assert_eq!(
+            merge_bounded_chunk_transcripts(&partial_first),
+            "Please review the document tomorrow"
+        );
+
+        // 3. Partial last word in chunk 1 AND partial first word in chunk 2.
+        let both_partial = [
+            BoundedChunkTranscript {
+                text: "Please review the docu".to_string(),
+                head_overlap_words: 0,
+                tail_overlap_words: 3,
+            },
+            BoundedChunkTranscript {
+                text: "se review the document tomorrow".to_string(),
+                head_overlap_words: 4,
+                tail_overlap_words: 0,
+            },
+        ];
+        assert_eq!(
+            merge_bounded_chunk_transcripts(&both_partial),
+            "Please review the document tomorrow"
+        );
+
+        // 4. Unicode accented case-insensitive overlap matching.
+        let accented = ["Un bel ÉTÉ", "été demain"];
+        assert_eq!(merge_chunk_transcripts(&accented), "Un bel ÉTÉ demain");
     }
 }

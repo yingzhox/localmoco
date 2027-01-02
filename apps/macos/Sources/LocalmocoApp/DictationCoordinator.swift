@@ -54,6 +54,13 @@ final class DictationCoordinator {
     static let idleUnloadDelaySeconds: Int = 15 * 60
     static var idleUnloadDelayMinutes: Int { idleUnloadDelaySeconds / 60 }
 
+    /// Scales the buffered Apple Speech fallback deadline with recording length (16 kHz)
+    /// while keeping short clips fast (800 ms floor) and capping long recordings at 10 s.
+    private nonisolated static func bufferedFallbackTimeoutMs(sampleCount: Int) -> Int {
+        let audioSeconds = max(0, sampleCount) / 16_000
+        return min(10_000, max(800, 800 + audioSeconds * 150))
+    }
+
     init(
         appState: LocalmocoAppState,
         permissions: PermissionsManager,
@@ -333,7 +340,10 @@ final class DictationCoordinator {
                                   )
                               })
                     {
-                        speechOut = await speechEngine.finish(generation: fallbackGen, timeoutMs: 800)
+                        speechOut = await speechEngine.finish(
+                            generation: fallbackGen,
+                            timeoutMs: Self.bufferedFallbackTimeoutMs(sampleCount: samples.count)
+                        )
                     } else {
                         speechOut = nil
                     }
@@ -355,7 +365,10 @@ final class DictationCoordinator {
                                   )
                               })
                     {
-                        speechOut = await speechEngine.finish(generation: fallbackGen, timeoutMs: 800)
+                        speechOut = await speechEngine.finish(
+                            generation: fallbackGen,
+                            timeoutMs: Self.bufferedFallbackTimeoutMs(sampleCount: samples.count)
+                        )
                     } else {
                         speechOut = nil
                     }

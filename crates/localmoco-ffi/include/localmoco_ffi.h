@@ -246,6 +246,18 @@ bool localmoco_model_metrics(
     char **out_quality_label
 );
 
+/* Returns ordered mirror-first download URLs (newline-delimited) and the pinned SHA-256 digest
+ * for `model_id`. Returns true when the model is downloadable with a verified SHA-256 pin;
+ * returns false for built-in, OS-managed, unknown, or multi-file bundle models.
+ * Non-null strings written to `*out_urls_newline` and `*out_sha256` must be freed with
+ * `localmoco_string_free`. */
+bool localmoco_model_download_info(
+    const char *model_id,
+    char **out_urls_newline,
+    char **out_sha256,
+    uint32_t *out_size_mb
+);
+
 #ifdef __cplusplus
 }
 #endif

@@ -492,8 +492,24 @@ struct SettingsView: View {
                         }
                         .buttonStyle(.plain)
 
-                        if let status = modelCache.statuses[model.id],
-                           case .installed = status
+                        if modelCache.verifyingModelIDs.contains(model.id) {
+                            Text("Verifying…")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(palette.textSecondary)
+                        } else if let progress = modelCache.downloadProgress[model.id] {
+                            HStack(spacing: 8) {
+                                Text("\(Int((progress * 100).rounded()))%")
+                                    .font(.system(size: 11.5, design: .monospaced))
+                                    .foregroundStyle(palette.textSecondary)
+                                Button("Cancel") {
+                                    modelCache.cancelDownload(modelID: model.id)
+                                }
+                                .buttonStyle(.plain)
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(palette.textMuted)
+                            }
+                        } else if let status = modelCache.statuses[model.id],
+                                  case .installed = status
                         {
                             Button("Remove") {
                                 let allIDs = (appState.asrModels + appState.cleanupModels).map(\.id)
@@ -506,13 +522,40 @@ struct SettingsView: View {
                         } else if let status = modelCache.statuses[model.id],
                                   case .corrupted = status
                         {
-                            Button("Remove") {
+                            HStack(spacing: 8) {
+                                if LocalmocoCore.modelDownloadInfo(modelID: model.id) != nil {
+                                    Button("Retry") {
+                                        let allIDs = (appState.asrModels + appState.cleanupModels).map(\.id)
+                                        Task { await modelCache.download(modelID: model.id, allModelIDs: allIDs) }
+                                    }
+                                    .buttonStyle(.plain)
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(palette.textPrimary)
+                                    .disabled(modelCache.busyModelIDs.contains(model.id))
+                                }
+                                Button("Remove") {
+                                    let allIDs = (appState.asrModels + appState.cleanupModels).map(\.id)
+                                    Task { await modelCache.remove(modelID: model.id, allModelIDs: allIDs) }
+                                }
+                                .buttonStyle(.plain)
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(palette.statusError)
+                                .disabled(modelCache.busyModelIDs.contains(model.id))
+                            }
+                        } else if let status = modelCache.statuses[model.id],
+                                  case .missing = status,
+                                  LocalmocoCore.modelDownloadInfo(modelID: model.id) != nil
+                        {
+                            Button("Download") {
                                 let allIDs = (appState.asrModels + appState.cleanupModels).map(\.id)
-                                Task { await modelCache.remove(modelID: model.id, allModelIDs: allIDs) }
+                                Task { await modelCache.download(modelID: model.id, allModelIDs: allIDs) }
                             }
                             .buttonStyle(.plain)
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(palette.statusError)
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(palette.textPrimary)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
                             .disabled(modelCache.busyModelIDs.contains(model.id))
                         }
 

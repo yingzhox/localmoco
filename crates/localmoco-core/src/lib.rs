@@ -41,9 +41,10 @@ pub use engine::{
 pub use error::CoreError;
 pub use model_store::{ModelInstallStatus, ModelStore};
 pub use models::{
-    CompatibilityStatus, LanguageCapability, LanguagePreference, MemoryTier, MetricSource,
-    ModelDescriptor, ModelKind, ModelMetrics, ModelRuntime, Sha256Hasher, builtin_models,
-    check_language_compatibility, find_model, models_by_kind, sha256_hex, verify_sha256,
+    CompatibilityStatus, LanguageCapability, LanguagePreference, MODEL_MIRROR_BASE_URL, MemoryTier,
+    MetricSource, ModelDescriptor, ModelKind, ModelMetrics, ModelRuntime, Sha256Hasher,
+    builtin_models, check_language_compatibility, find_model, models_by_kind, sha256_hex,
+    verify_sha256,
 };
 pub use pipeline::{AudioStep, DictationOutput, DictationSession, SessionState};
 pub use wav::parse_wav_pcm16_mono;

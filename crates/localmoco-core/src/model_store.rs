@@ -479,6 +479,8 @@ mod tests {
             active_ram_mb: 16,
             typical_latency_ms: 50,
             license: "MIT",
+            download_url: None,
+            mirror_enabled: false,
             sha256: Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"), // sha256("abc")
             metrics: None,
         };

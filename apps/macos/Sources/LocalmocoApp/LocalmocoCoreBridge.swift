@@ -361,6 +361,42 @@ enum LocalmocoCore {
             metrics: metrics
         )
     }
+
+    struct ModelDownloadInfo: Equatable, Sendable {
+        let urls: [URL]
+        let sha256: String
+        let downloadSizeMB: Int
+    }
+
+    static func modelDownloadInfo(modelID: String) -> ModelDownloadInfo? {
+        var urlsPtr: UnsafeMutablePointer<CChar>?
+        var shaPtr: UnsafeMutablePointer<CChar>?
+        var sizeMB: UInt32 = 0
+
+        let ok = modelID.withCString { idPtr in
+            localmoco_model_download_info(idPtr, &urlsPtr, &shaPtr, &sizeMB)
+        }
+        defer {
+            if let urlsPtr {
+                localmoco_string_free(urlsPtr)
+            }
+            if let shaPtr {
+                localmoco_string_free(shaPtr)
+            }
+        }
+
+        guard ok, let urlsPtr, let shaPtr else { return nil }
+        let urls = String(cString: urlsPtr)
+            .split(separator: "\n")
+            .compactMap { URL(string: String($0)) }
+            .filter { $0.scheme?.lowercased() == "https" }
+        guard !urls.isEmpty else { return nil }
+        return ModelDownloadInfo(
+            urls: urls,
+            sha256: String(cString: shaPtr),
+            downloadSizeMB: Int(sizeMB)
+        )
+    }
 }
 
 /// Thread-safe RAII actor wrapping an opaque Rust `LocalmocoSessionHandle`.

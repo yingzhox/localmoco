@@ -1250,6 +1250,68 @@ pub unsafe extern "C" fn localmoco_model_metrics(
     .unwrap_or(false)
 }
 
+/// Returns ordered mirror-first download URLs (newline-delimited) and the pinned SHA-256 digest
+/// for `model_id`.
+///
+/// Always initializes output pointers when non-null. Returns `false` for unknown, built-in,
+/// OS-managed, or multi-file bundle models that do not declare a verified single-file download.
+/// Any non-null strings written to `*out_urls_newline` and `*out_sha256` must be freed with
+/// [`localmoco_string_free`].
+///
+/// # Safety
+/// `model_id` must be null or a valid NUL-terminated C string.
+/// All non-null output pointers must be valid and writable.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn localmoco_model_download_info(
+    model_id: *const c_char,
+    out_urls_newline: *mut *mut c_char,
+    out_sha256: *mut *mut c_char,
+    out_size_mb: *mut u32,
+) -> bool {
+    catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: Output pointers are null-checked before initialization.
+        unsafe {
+            if !out_urls_newline.is_null() {
+                *out_urls_newline = ptr::null_mut();
+            }
+            if !out_sha256.is_null() {
+                *out_sha256 = ptr::null_mut();
+            }
+            if !out_size_mb.is_null() {
+                *out_size_mb = 0;
+            }
+        }
+
+        // SAFETY: `model_id` is null-checked inside `c_str_to_string`.
+        let Some(id) = (unsafe { c_str_to_string(model_id) }) else {
+            return false;
+        };
+        let Some(descriptor) = find_model(&id) else {
+            return false;
+        };
+        let Some(sha256) = descriptor.sha256 else {
+            return false;
+        };
+        let urls = descriptor.download_urls();
+        if urls.is_empty() {
+            return false;
+        }
+
+        let joined_urls = urls.join("\n");
+        // SAFETY: Output pointers are null-checked before dereferencing.
+        unsafe {
+            write_owned_c_string(out_urls_newline, &joined_urls);
+            write_owned_c_string(out_sha256, sha256);
+            if !out_size_mb.is_null() {
+                *out_size_mb = descriptor.download_size_mb;
+            }
+        }
+        true
+    }))
+    .unwrap_or(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1763,6 +1825,54 @@ mod tests {
                 &raw mut source,
                 &raw mut label_ptr,
             ));
+        }
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn c_abi_reads_mirror_first_download_info_and_rejects_builtin_models() {
+        let flowscribe = CString::new("flowscribe-350m-q4").expect("flowscribe");
+        let rules = CString::new("rules-only").expect("rules");
+        let mut urls_ptr: *mut c_char = ptr::null_mut();
+        let mut sha_ptr: *mut c_char = ptr::null_mut();
+        let mut size_mb: u32 = 0;
+
+        unsafe {
+            assert!(localmoco_model_download_info(
+                flowscribe.as_ptr(),
+                &raw mut urls_ptr,
+                &raw mut sha_ptr,
+                &raw mut size_mb,
+            ));
+            assert_eq!(size_mb, 223);
+            assert!(!urls_ptr.is_null());
+            assert!(!sha_ptr.is_null());
+            let urls = CStr::from_ptr(urls_ptr).to_string_lossy().into_owned();
+            let lines: Vec<&str> = urls.lines().collect();
+            assert_eq!(lines.len(), 2);
+            assert!(
+                lines[0].starts_with("https://assets.localmoco.app/v1/models/flowscribe-350m-q4/")
+            );
+            assert!(
+                lines[1].starts_with("https://huggingface.co/Abdullahu5mani/FlowScribe-350M-GGUF/")
+            );
+            assert_eq!(
+                CStr::from_ptr(sha_ptr).to_string_lossy(),
+                "ba8248deeeb2b0947e8099020e6e2912aab8ecc04405166b81da103030c05447"
+            );
+            localmoco_string_free(urls_ptr);
+            localmoco_string_free(sha_ptr);
+
+            // Built-in model returns false and leaves output pointers NULL.
+            assert!(!localmoco_model_download_info(
+                rules.as_ptr(),
+                &raw mut urls_ptr,
+                &raw mut sha_ptr,
+                &raw mut size_mb,
+            ));
+            assert!(urls_ptr.is_null());
+            assert!(sha_ptr.is_null());
+            assert_eq!(size_mb, 0);
         }
     }
 }

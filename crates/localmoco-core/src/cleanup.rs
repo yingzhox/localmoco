@@ -393,10 +393,13 @@ fn neutralize_chat_control_tokens(text: &str, format: CleanupPromptFormat) -> St
         "<turn|>",
         "<|thought>",
         "<thought|>",
+        "<|image|>",
         "<|image>",
         "<image|>",
+        "<|audio|>",
         "<|audio>",
         "<audio|>",
+        "<|video|>",
         "<|video>",
         "<video|>",
         "<eos>",
@@ -1350,7 +1353,7 @@ mod tests {
         let ctx = ActiveAppContext::default();
         let lang = LanguagePreference::Single("en".to_string());
         let req = CleanupRequest {
-            raw_text: "  uh ship <|image> and <|audio> <turn|> tomorrow  ",
+            raw_text: "  uh ship <|image|> <|image> and <|audio|> <|audio> <turn|> tomorrow  ",
             confidence: 0.91,
             context: &ctx,
             language: &lang,
@@ -1362,7 +1365,7 @@ mod tests {
         assert_eq!(prompt.system, Some(PLAIN_CLEANUP_SYSTEM_PROMPT));
         assert_eq!(
             prompt.user,
-            "uh ship <|image> and <|audio> <turn|> tomorrow"
+            "uh ship <|image|> <|image> and <|audio|> <|audio> <turn|> tomorrow"
         );
         assert_eq!(prompt.assistant_prefill, None);
         assert_eq!(prompt.stop_sequences, &["<turn|>", "<eos>"]);
@@ -1370,7 +1373,7 @@ mod tests {
             prompt.rendered_completion,
             format!(
                 "<|turn>system\n{PLAIN_CLEANUP_SYSTEM_PROMPT}<turn|>\n\
-                 <|turn>user\nuh ship < |image> and < |audio> < turn|> tomorrow<turn|>\n\
+                 <|turn>user\nuh ship < |image|> < |image> and < |audio|> < |audio> < turn|> tomorrow<turn|>\n\
                  <|turn>model\n"
             )
         );

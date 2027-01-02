@@ -256,6 +256,9 @@ impl ModelStore {
                     )));
                 }
             }
+
+            let unpacked = entry.path().join("unpacked");
+            total = total.saturating_add(directory_tree_bytes(&unpacked)?);
         }
         Ok(total)
     }
@@ -272,6 +275,97 @@ impl ModelStore {
         }
         Ok(self.root_dir.join(model_id))
     }
+}
+
+fn directory_tree_bytes(root: &Path) -> Result<u64, CoreError> {
+    let meta = match fs::symlink_metadata(root) {
+        Ok(meta) => meta,
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(0);
+        }
+        Err(err) => {
+            return Err(CoreError::EngineFailure(format!(
+                "failed to inspect `{}`: {err}",
+                root.display()
+            )));
+        }
+    };
+    if meta.file_type().is_symlink() {
+        return Ok(0);
+    }
+    if meta.is_file() {
+        return Ok(meta.len());
+    }
+    if !meta.is_dir() {
+        return Ok(0);
+    }
+
+    let mut total = 0_u64;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                // Skip directories removed concurrently while a runner rebuilds `unpacked/`.
+                continue;
+            }
+            Err(err) => {
+                return Err(CoreError::EngineFailure(format!(
+                    "failed to read `{}`: {err}",
+                    dir.display()
+                )));
+            }
+        };
+        for entry_res in entries {
+            let entry = match entry_res {
+                Ok(entry) => entry,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    return Err(CoreError::EngineFailure(format!(
+                        "failed to read entry in `{}`: {err}",
+                        dir.display()
+                    )));
+                }
+            };
+            let path = entry.path();
+            let entry_meta = match fs::symlink_metadata(&path) {
+                Ok(meta) => meta,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    continue;
+                }
+                Err(err) => {
+                    return Err(CoreError::EngineFailure(format!(
+                        "failed to inspect `{}`: {err}",
+                        path.display()
+                    )));
+                }
+            };
+            if entry_meta.file_type().is_symlink() {
+                continue;
+            }
+            if entry_meta.is_dir() {
+                stack.push(path);
+            } else if entry_meta.is_file() {
+                total = total.saturating_add(entry_meta.len());
+            }
+        }
+    }
+    Ok(total)
 }
 
 fn resolve_expected_sha256(
@@ -541,5 +635,21 @@ mod tests {
                 Err(CoreError::UnknownModel(_))
             ));
         }
+    }
+
+    #[test]
+    fn total_cached_bytes_includes_unpacked_bundle_files() {
+        let dir = TempDirGuard::new("unpacked-bytes");
+        let store = ModelStore::new(dir.0.clone());
+        let model_dir = dir.0.join("parakeet-redux-coreml");
+        let unpacked_nested = model_dir.join("unpacked").join("Encoder.mlmodelc");
+        fs::create_dir_all(&unpacked_nested).expect("create unpacked dir");
+
+        fs::write(model_dir.join("model.bin"), vec![1u8; 100]).expect("write archive");
+        fs::write(unpacked_nested.join("weights.bin"), vec![2u8; 250]).expect("write weights");
+        fs::write(model_dir.join("unpacked").join("vocab.json"), vec![3u8; 50])
+            .expect("write vocab");
+
+        assert_eq!(store.try_total_cached_bytes().expect("total bytes"), 400);
     }
 }

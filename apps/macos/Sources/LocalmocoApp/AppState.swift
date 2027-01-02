@@ -313,7 +313,8 @@ final class LocalmocoAppState {
             paramLabel: "600M",
             sizeLabel: "177 MB",
             runtimeLabel: "CoreML GPU",
-            licenseLabel: "CC-BY-4.0"
+            licenseLabel: "CC-BY-4.0",
+            isLiveRuntimeAvailable: LocalParakeetCoreMLRunner.isSupportedOS
         ),
         ModelOption(
             id: "sensevoice-small",

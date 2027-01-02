@@ -154,8 +154,10 @@ pub fn merge_bounded_chunk_transcripts(chunks: &[BoundedChunkTranscript]) -> Str
 
         // If no exact edge match succeeded (e.g. a window boundary cut a word into a partial
         // token at the end of chunk `i` or start of chunk `i+1`), allow trimming at most one
-        // partial edge word on either side provided at least 2 anchor words match inside the
-        // shared overlap interval.
+        // partial edge word on either side provided:
+        // 1. At least 2 anchor words match inside the shared overlap interval, AND
+        // 2. Each trimmed edge token is confirmed to be a prefix/suffix fragment of the
+        //    corresponding full word on the other side (so complete words are never discarded).
         if best.is_none() {
             for (trim_prev, trim_next) in [(1usize, 0usize), (0, 1), (1, 1)] {
                 if prev_limit <= trim_prev || next_limit <= trim_next {
@@ -166,13 +168,38 @@ pub fn merge_bounded_chunk_transcripts(chunks: &[BoundedChunkTranscript]) -> Str
                     let prev_end = merged_words.len() - trim_prev;
                     let suffix = &merged_words[prev_end - k..prev_end];
                     let prefix = &next_words[trim_next..trim_next + k];
-                    if words_match_overlap(suffix, prefix) {
-                        let candidate = (k, trim_prev, trim_next);
-                        if best.is_none_or(|cur| candidate.0 > cur.0) {
-                            best = Some(candidate);
-                        }
-                        break;
+                    if !words_match_overlap(suffix, prefix) {
+                        continue;
                     }
+                    if trim_prev == 1 {
+                        let trimmed_prev = normalized_overlap_word(&merged_words[prev_end]);
+                        let Some(full_next) = next_words.get(trim_next + k) else {
+                            continue;
+                        };
+                        let normalized_full_next = normalized_overlap_word(full_next);
+                        if trimmed_prev.is_empty()
+                            || !normalized_full_next.starts_with(&trimmed_prev)
+                        {
+                            continue;
+                        }
+                    }
+                    if trim_next == 1 {
+                        let trimmed_next = normalized_overlap_word(next_words[0]);
+                        if prev_end <= k {
+                            continue;
+                        }
+                        let normalized_full_prev =
+                            normalized_overlap_word(&merged_words[prev_end - k - 1]);
+                        if trimmed_next.is_empty() || !normalized_full_prev.ends_with(&trimmed_next)
+                        {
+                            continue;
+                        }
+                    }
+                    let candidate = (k, trim_prev, trim_next);
+                    if best.is_none_or(|cur| candidate.0 > cur.0) {
+                        best = Some(candidate);
+                    }
+                    break;
                 }
             }
         }
@@ -413,7 +440,48 @@ mod tests {
             "Please review the document tomorrow"
         );
 
-        // 4. Unicode accented case-insensitive overlap matching.
+        // 4. Non-fragment unmatched edge word must NOT be discarded even with >=2 matching neighbors.
+        let complete_unmatched_word = [
+            BoundedChunkTranscript {
+                text: "Lock the front door now".to_string(),
+                head_overlap_words: 0,
+                tail_overlap_words: 4,
+            },
+            BoundedChunkTranscript {
+                text: "the front door before leaving".to_string(),
+                head_overlap_words: 3,
+                tail_overlap_words: 0,
+            },
+        ];
+        assert_eq!(
+            merge_bounded_chunk_transcripts(&complete_unmatched_word),
+            "Lock the front door now the front door before leaving"
+        );
+
+        // 5. Empty middle window resets overlap so non-adjacent chunks are never merged.
+        let empty_middle = [
+            BoundedChunkTranscript {
+                text: "Check the logs".to_string(),
+                head_overlap_words: 0,
+                tail_overlap_words: 2,
+            },
+            BoundedChunkTranscript {
+                text: String::new(),
+                head_overlap_words: 0,
+                tail_overlap_words: 0,
+            },
+            BoundedChunkTranscript {
+                text: "the logs again".to_string(),
+                head_overlap_words: 2,
+                tail_overlap_words: 0,
+            },
+        ];
+        assert_eq!(
+            merge_bounded_chunk_transcripts(&empty_middle),
+            "Check the logs the logs again"
+        );
+
+        // 6. Unicode accented case-insensitive overlap matching.
         let accented = ["Un bel ÉTÉ", "été demain"];
         assert_eq!(merge_chunk_transcripts(&accented), "Un bel ÉTÉ demain");
     }

@@ -308,20 +308,53 @@ fn directory_tree_bytes(root: &Path) -> Result<u64, CoreError> {
     let mut total = 0_u64;
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
-        let entries = fs::read_dir(&dir).map_err(|err| {
-            CoreError::EngineFailure(format!("failed to read `{}`: {err}", dir.display()))
-        })?;
-        for entry_res in entries {
-            let entry = entry_res.map_err(|err| {
-                CoreError::EngineFailure(format!(
-                    "failed to read entry in `{}`: {err}",
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                // Skip directories removed concurrently while a runner rebuilds `unpacked/`.
+                continue;
+            }
+            Err(err) => {
+                return Err(CoreError::EngineFailure(format!(
+                    "failed to read `{}`: {err}",
                     dir.display()
-                ))
-            })?;
+                )));
+            }
+        };
+        for entry_res in entries {
+            let entry = match entry_res {
+                Ok(entry) => entry,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    return Err(CoreError::EngineFailure(format!(
+                        "failed to read entry in `{}`: {err}",
+                        dir.display()
+                    )));
+                }
+            };
             let path = entry.path();
-            let entry_meta = fs::symlink_metadata(&path).map_err(|err| {
-                CoreError::EngineFailure(format!("failed to inspect `{}`: {err}", path.display()))
-            })?;
+            let entry_meta = match fs::symlink_metadata(&path) {
+                Ok(meta) => meta,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    continue;
+                }
+                Err(err) => {
+                    return Err(CoreError::EngineFailure(format!(
+                        "failed to inspect `{}`: {err}",
+                        path.display()
+                    )));
+                }
+            };
             if entry_meta.file_type().is_symlink() {
                 continue;
             }

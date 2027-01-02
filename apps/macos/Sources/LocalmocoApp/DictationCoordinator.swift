@@ -378,6 +378,7 @@ final class DictationCoordinator {
                     speechOut = nil
                 }
 
+                guard !Task.isCancelled else { return }
                 if let speechOut {
                     let llmCleaned = await llamaRunner.clean(
                         modelID: cleanupModelID,

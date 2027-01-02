@@ -112,7 +112,9 @@ actor LocalParakeetCoreMLRunner {
         guard let pipeline = await ensureLoaded(cacheDir: cacheDir) else { return nil }
         guard !Task.isCancelled else { return nil }
 
-        return Self.runInference(pipeline: pipeline, samples: samples16k)
+        let output = Self.runInference(pipeline: pipeline, samples: samples16k)
+        guard !Task.isCancelled else { return nil }
+        return output
     }
 
     /// Releases all loaded CoreML models and cancels any in-flight cold load.
@@ -503,15 +505,15 @@ actor LocalParakeetCoreMLRunner {
             ) else {
                 return nil
             }
-            if !decoded.text.isEmpty {
-                boundedChunks.append(
-                    LocalmocoCore.BoundedChunkTranscript(
-                        text: decoded.text,
-                        headOverlapWords: decoded.headOverlapWords,
-                        tailOverlapWords: decoded.tailOverlapWords
-                    )
+            // Always append every window (including empty ones) so Rust's bounded merger resets
+            // overlap across silent middle windows and never merges non-adjacent chunks.
+            boundedChunks.append(
+                LocalmocoCore.BoundedChunkTranscript(
+                    text: decoded.text,
+                    headOverlapWords: decoded.text.isEmpty ? 0 : decoded.headOverlapWords,
+                    tailOverlapWords: decoded.text.isEmpty ? 0 : decoded.tailOverlapWords
                 )
-            }
+            )
             probSum += decoded.probSum
             probCount += decoded.probCount
         }

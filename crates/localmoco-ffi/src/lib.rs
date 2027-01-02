@@ -1520,7 +1520,7 @@ mod tests {
         std::fs::write(&src_path, payload).expect("write src");
 
         let dir_cstr = CString::new(dir.to_string_lossy().as_ref()).expect("dir cstr");
-        let model_cstr = CString::new("moonshine-streaming-tiny-en").expect("model cstr");
+        let model_cstr = CString::new("whisper-tiny-multilingual").expect("model cstr");
         let src_cstr = CString::new(src_path.to_string_lossy().as_ref()).expect("src cstr");
         let digest_cstr = CString::new(digest).expect("digest cstr");
 

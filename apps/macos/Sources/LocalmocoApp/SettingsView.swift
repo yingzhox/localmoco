@@ -405,6 +405,19 @@ struct SettingsView: View {
                 palette: palette
             )
 
+            let cachedLegacyModels = appState.legacyCatalogModels.filter { entry in
+                guard let status = modelCache.statuses[entry.id] else { return false }
+                switch status {
+                case .installed, .corrupted:
+                    return true
+                case .builtIn, .missing, .unknown:
+                    return false
+                }
+            }
+            if !cachedLegacyModels.isEmpty {
+                legacyCachedModelsList(models: cachedLegacyModels, palette: palette)
+            }
+
             settingsGroup(palette: palette) {
                 toggleRow(
                     "Keep Cleanup Model Warm",
@@ -427,7 +440,60 @@ struct SettingsView: View {
                 + appState.enhancerModels
                 + appState.vadModels
                 + appState.turnModels
-        ).map(\.id)
+        ).map(\.id) + appState.legacyCatalogModels.map(\.id)
+    }
+
+    private func legacyCachedModelsList(
+        models: [LocalmocoAppState.LegacyModelEntry],
+        palette: FinishPalette
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Cached Legacy Models")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(palette.textSecondary)
+
+            VStack(spacing: 0) {
+                ForEach(Array(models.enumerated()), id: \.element.id) { index, entry in
+                    if index > 0 {
+                        Divider().overlay(palette.hairlineBorder)
+                    }
+
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 8) {
+                                Text(entry.name)
+                                    .font(.system(size: 13, weight: .medium))
+                                    .foregroundStyle(palette.textPrimary)
+                                if let cacheStatus = modelCache.statuses[entry.id] {
+                                    Text(cacheStatus.displayLabel)
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(cacheStatusColor(for: cacheStatus, palette: palette))
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                }
+                            }
+                            Text("No longer in curated picker · remove to reclaim disk space")
+                                .font(.system(size: 11))
+                                .foregroundStyle(palette.textMuted)
+                        }
+                        Spacer()
+                        Button("Remove") {
+                            let allIDs = allManagedModelIDs
+                            Task { await modelCache.remove(modelID: entry.id, allModelIDs: allIDs) }
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(palette.statusError)
+                        .disabled(modelCache.busyModelIDs.contains(entry.id))
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                }
+            }
+            .settingsCard(palette: palette)
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        }
     }
 
     private func refreshModelCacheStatuses() async {
@@ -447,7 +513,8 @@ struct SettingsView: View {
 
             VStack(spacing: 0) {
                 ForEach(Array(models.enumerated()), id: \.element.id) { index, model in
-                    let isSelected = selectedID?.wrappedValue == model.id
+                    let canSelect = selectedID != nil && model.isLiveRuntimeAvailable
+                    let isSelected = canSelect && selectedID?.wrappedValue == model.id
                     let verdict = model.compatibility(with: appState.languageMode)
 
                     if index > 0 {
@@ -475,12 +542,26 @@ struct SettingsView: View {
                                             .padding(.vertical, 2)
                                             .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
                                     } else if let cacheStatus = modelCache.statuses[model.id] {
-                                        Text(cacheStatus.displayLabel)
+                                        let badgeText = (!model.isLiveRuntimeAvailable && {
+                                            if case .installed = cacheStatus { return true }
+                                            return false
+                                        }())
+                                            ? "\(cacheStatus.displayLabel) · Cache only"
+                                            : cacheStatus.displayLabel
+                                        Text(badgeText)
                                             .font(.system(size: 11))
                                             .foregroundStyle(cacheStatusColor(for: cacheStatus, palette: palette))
                                             .padding(.horizontal, 6)
                                             .padding(.vertical, 2)
                                             .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                    }
+                                    if !model.isLiveRuntimeAvailable && selectedID != nil {
+                                        Text("Runner pending")
+                                            .font(.system(size: 11))
+                                            .foregroundStyle(palette.textMuted)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(Color.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
                                     }
                                 }
                                 if let metrics = model.metrics {
@@ -502,7 +583,7 @@ struct SettingsView: View {
                             Spacer()
                         }
 
-                        if let selectedID {
+                        if canSelect, let selectedID {
                             Button {
                                 selectedID.wrappedValue = model.id
                             } label: {
@@ -580,7 +661,7 @@ struct SettingsView: View {
                             .disabled(modelCache.busyModelIDs.contains(model.id))
                         }
 
-                        if let selectedID {
+                        if canSelect, let selectedID {
                             Button {
                                 selectedID.wrappedValue = model.id
                             } label: {
